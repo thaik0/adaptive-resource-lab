@@ -1,0 +1,128 @@
+"""Domain models shared by future simulator components."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from math import isclose
+
+
+@dataclass
+class Request:
+    """Describes a request as it arrives at the system."""
+
+    request_id: int
+    arrival_time: float
+    size: float = 1.0
+    priority: int = 0
+    sla: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.request_id < 0:
+            raise ValueError("request_id must be nonnegative")
+        if self.arrival_time < 0:
+            raise ValueError("arrival_time must be nonnegative")
+        if self.size <= 0:
+            raise ValueError("size must be greater than zero")
+        if self.priority < 0:
+            raise ValueError("priority must be nonnegative")
+        if self.sla is not None and self.sla <= 0:
+            raise ValueError("sla must be greater than zero when provided")
+
+
+@dataclass(frozen=True)
+class ServerConfig:
+    """Defines the fixed, immutable configuration of a server."""
+
+    server_id: int
+    mean_service_time: float
+    cost_per_request: float
+    failure_probability: float
+    capacity: int = 1
+
+    def __post_init__(self) -> None:
+        if self.server_id < 0:
+            raise ValueError("server_id must be nonnegative")
+        if self.mean_service_time <= 0:
+            raise ValueError("mean_service_time must be greater than zero")
+        if self.cost_per_request < 0:
+            raise ValueError("cost_per_request must be nonnegative")
+        if not 0 <= self.failure_probability <= 1:
+            raise ValueError("failure_probability must be between zero and one inclusive")
+        if self.capacity < 1:
+            raise ValueError("capacity must be at least one")
+
+
+@dataclass
+class ServerState:
+    """Tracks mutable request counters for one server."""
+
+    queued_requests: int = 0
+    active_requests: int = 0
+    completed_requests: int = 0
+    failed_requests: int = 0
+
+    def __post_init__(self) -> None:
+        if self.queued_requests < 0:
+            raise ValueError("queued_requests must be nonnegative")
+        if self.active_requests < 0:
+            raise ValueError("active_requests must be nonnegative")
+        if self.completed_requests < 0:
+            raise ValueError("completed_requests must be nonnegative")
+        if self.failed_requests < 0:
+            raise ValueError("failed_requests must be nonnegative")
+
+    @property
+    def total_requests_in_system(self) -> int:
+        """Return the number of queued and actively processing requests."""
+        return self.queued_requests + self.active_requests
+
+
+@dataclass
+class RequestOutcome:
+    """Records the completed result of processing a request on a server."""
+
+    request_id: int
+    server_id: int
+    start_time: float
+    completion_time: float
+    queue_delay: float
+    service_time: float
+    cost: float
+    succeeded: bool
+
+    def __post_init__(self) -> None:
+        if self.request_id < 0:
+            raise ValueError("request_id must be nonnegative")
+        if self.server_id < 0:
+            raise ValueError("server_id must be nonnegative")
+        if self.start_time < 0:
+            raise ValueError("start_time must be nonnegative")
+        if self.completion_time < 0:
+            raise ValueError("completion_time must be nonnegative")
+        if self.queue_delay < 0:
+            raise ValueError("queue_delay must be nonnegative")
+        if self.service_time < 0:
+            raise ValueError("service_time must be nonnegative")
+        if self.cost < 0:
+            raise ValueError("cost must be nonnegative")
+        if self.completion_time < self.start_time:
+            raise ValueError("completion_time must not be earlier than start_time")
+        if not isclose(
+            self.completion_time - self.start_time,
+            self.service_time,
+            rel_tol=1e-9,
+            abs_tol=1e-9,
+        ):
+            raise ValueError(
+                "completion_time - start_time must equal service_time within tolerance"
+            )
+
+    @property
+    def processing_latency(self) -> float:
+        """Return elapsed processing time, excluding queue delay."""
+        return self.completion_time - self.start_time
+
+    @property
+    def total_latency(self) -> float:
+        """Return queue delay plus service time."""
+        return self.queue_delay + self.service_time
