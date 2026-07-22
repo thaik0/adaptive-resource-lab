@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from heapq import heappop, heappush
 
 from .metrics import MetricsCollector
-from .models import Request, RequestOutcome, ServerConfig
+from .models import Request, RequestOutcome, ServerConfig, ServiceTimeChange
 from .policies import RoutingPolicy
 from .server import Server
 
@@ -27,6 +27,7 @@ class Simulator:
         servers: Sequence[ServerConfig | Server],
         policy: RoutingPolicy,
         seed: int | None = None,
+        service_time_changes: Sequence[ServiceTimeChange] | None = None,
     ) -> None:
         self._server_configs = tuple(
             server.config if isinstance(server, Server) else server
@@ -36,6 +37,9 @@ class Simulator:
         self.seed = seed
         self.servers = [Server(config) for config in self._server_configs]
         self._rng = random.Random(seed)
+        self._service_time_changes = tuple(service_time_changes or ())
+        self._next_service_time_change_index = 0
+        self._validate_service_time_changes()
 
     def run(
         self,
@@ -63,6 +67,7 @@ class Simulator:
                 _, _, completed_outcome = heappop(pending_feedback)
                 self._observe(completed_outcome)
 
+            self._apply_pending_service_time_changes(request.arrival_time)
             for server in self.servers:
                 server.refresh_state(request.arrival_time)
             server_index = self.policy.select_server(request, self.servers, self._rng)
@@ -96,6 +101,7 @@ class Simulator:
         self._rng = random.Random(self.seed)
         for server in self.servers:
             server.reset()
+        self._next_service_time_change_index = 0
 
         reset = getattr(self.policy, "reset", None)
         if callable(reset):
@@ -111,6 +117,19 @@ class Simulator:
         if callable(observe):
             observe(outcome)
 
+    def _apply_pending_service_time_changes(self, current_time: float) -> None:
+        """Apply scheduled changes through ``current_time`` in caller order."""
+        while (
+            self._next_service_time_change_index < len(self._service_time_changes)
+            and self._service_time_changes[self._next_service_time_change_index].time
+            <= current_time
+        ):
+            change = self._service_time_changes[self._next_service_time_change_index]
+            self._server_by_id(change.server_id).apply_service_time_change(
+                change.new_mean_service_time
+            )
+            self._next_service_time_change_index += 1
+
     def _validate_servers(self) -> None:
         """Check the server collection before a run."""
         if not self.servers:
@@ -119,6 +138,34 @@ class Simulator:
         server_ids = [server.config.server_id for server in self.servers]
         if len(server_ids) != len(set(server_ids)):
             raise ValueError("simulator requires unique server IDs")
+
+    def _validate_service_time_changes(self) -> None:
+        """Validate the fixed schedule while preserving equal-time order."""
+        server_ids = {server.config.server_id for server in self.servers}
+        previous_time = -1.0
+        for index, change in enumerate(self._service_time_changes):
+            if not isinstance(change, ServiceTimeChange):
+                raise TypeError(
+                    "service_time_changes must contain ServiceTimeChange instances"
+                )
+            if change.server_id not in server_ids:
+                raise ValueError(
+                    "service-time change references unknown server ID "
+                    f"{change.server_id}"
+                )
+            if change.time < previous_time:
+                raise ValueError(
+                    "service-time changes must be in nondecreasing time order; "
+                    f"change at index {index} is out of order"
+                )
+            previous_time = change.time
+
+    def _server_by_id(self, server_id: int) -> Server:
+        """Find an already-validated simulation server by its public ID."""
+        for server in self.servers:
+            if server.config.server_id == server_id:
+                return server
+        raise RuntimeError(f"unknown server ID {server_id}")
 
     @staticmethod
     def _validate_request_ids(requests: Sequence[Request]) -> None:

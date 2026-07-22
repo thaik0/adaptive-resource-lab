@@ -22,6 +22,7 @@ from .policies import (
     RandomPolicy,
     RoundRobinPolicy,
     RoutingPolicy,
+    UCBPolicy,
 )
 from .simulator import Simulator
 
@@ -38,6 +39,7 @@ POLICY_FACTORIES: dict[str, PolicyFactory] = {
     "Round Robin": RoundRobinPolicy,
     "Least Loaded": LeastLoadedPolicy,
     "Epsilon Greedy": lambda: EpsilonGreedyPolicy(epsilon=0.1),
+    "UCB": lambda: UCBPolicy(alpha=1.0),
 }
 POLICY_NAMES = tuple(POLICY_FACTORIES)
 

@@ -29,6 +29,18 @@ class FixedServiceRng:
         return 0.5
 
 
+class RateRecordingRng(FixedServiceRng):
+    """Record the rates passed to exponential service-time sampling."""
+
+    def __init__(self, service_times: list[float]) -> None:
+        super().__init__(service_times)
+        self.rates: list[float] = []
+
+    def expovariate(self, rate: float) -> float:
+        self.rates.append(rate)
+        return super().expovariate(rate)
+
+
 def test_new_server_has_no_active_or_queued_requests() -> None:
     server = make_server()
 
@@ -217,3 +229,72 @@ def test_server_reset_clears_outstanding_queue_state() -> None:
     assert server.next_available_time == 0.0
     assert server.state.active_requests == 0
     assert server.state.queued_requests == 0
+
+
+@pytest.mark.parametrize("new_mean", (0.0, -1.0, float("nan"), float("inf")))
+def test_service_time_changes_reject_nonpositive_or_nonfinite_means(
+    new_mean: float,
+) -> None:
+    with pytest.raises(ValueError, match="new_mean_service_time"):
+        make_server().apply_service_time_change(new_mean)
+
+
+def test_service_time_change_only_affects_future_sampling_and_not_configuration() -> None:
+    server = make_server()
+    rng = RateRecordingRng([2.5, 7.5])
+    first = server.process(Request(request_id=0, arrival_time=0.0), rng)  # type: ignore[arg-type]
+    counters_before_change = (
+        server.state.completed_requests,
+        server.state.failed_requests,
+    )
+    next_available_before_change = server.next_available_time
+
+    server.apply_service_time_change(4.0)
+    second = server.process(Request(request_id=1, arrival_time=0.0), rng)  # type: ignore[arg-type]
+
+    assert rng.rates == [0.5, 0.25]
+    assert first.completion_time == 2.5
+    assert next_available_before_change == first.completion_time
+    assert server.config.mean_service_time == 2.0
+    assert counters_before_change == (1, 0)
+    assert server.state.completed_requests == 2
+    assert server.state.failed_requests == 0
+    assert second.start_time == first.completion_time
+
+
+def test_service_time_change_does_not_clear_existing_queue_state_or_counters() -> None:
+    server = make_server()
+    server.process(
+        Request(request_id=0, arrival_time=0.0), FixedServiceRng([5.0])  # type: ignore[arg-type]
+    )
+    before = (
+        server.state.active_requests,
+        server.state.queued_requests,
+        server.state.completed_requests,
+        server.state.failed_requests,
+        server.next_available_time,
+    )
+
+    server.apply_service_time_change(3.0)
+
+    assert (
+        server.state.active_requests,
+        server.state.queued_requests,
+        server.state.completed_requests,
+        server.state.failed_requests,
+        server.next_available_time,
+    ) == before
+    assert server.config.mean_service_time == 2.0
+
+
+def test_server_reset_restores_configured_service_time_mean_and_determinism() -> None:
+    server = make_server()
+    server.apply_service_time_change(4.0)
+    server.reset()
+
+    assert server._current_mean_service_time == 2.0
+    request = Request(request_id=0, arrival_time=0.0)
+    first = server.process(request, random.Random(42))
+    second_server = make_server()
+    second = second_server.process(request, random.Random(42))
+    assert first == second

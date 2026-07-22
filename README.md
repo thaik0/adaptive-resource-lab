@@ -36,19 +36,38 @@ outcomes = simulator.run([Request(request_id=0, arrival_time=0.0)])
 ```
 
 The current scope deliberately excludes event queues, multi-capacity servers,
-learning policies beyond the first epsilon-greedy policy, and time-based
-pricing.
+sliding-window learning, Thompson sampling, and time-based pricing.
 
 ## Baseline routing experiment
 
 The first reproducible experiment asks: **How do simple routing policies
 compare when servers differ in speed, cost, and failure probability?** It
-compares `RandomPolicy`, `RoundRobinPolicy`, `LeastLoadedPolicy`, and
-`EpsilonGreedyPolicy` over 20 independent trials, using seeds `0` through
-`19`. The epsilon-greedy policy uses ε = 0.1 and learns only each server's
-observed mean service time after requests complete. It deliberately ignores
-queue state, so learning that a server is fast can overload it and increase
-queue delay.
+compares `RandomPolicy`, `RoundRobinPolicy`, `LeastLoadedPolicy`,
+`EpsilonGreedyPolicy`, and `UCBPolicy` over 20 independent trials, using seeds
+`0` through `19`.
+
+The epsilon-greedy policy uses ε = 0.1 and learns only each server's observed
+mean service time after requests complete. It deliberately ignores queue
+state, so learning that a server is fast can overload it and increase queue
+delay.
+
+`UCBPolicy(alpha=1.0)` learns the same mean service time, but explores using
+uncertainty rather than a fixed random probability. Because service time is a
+quantity to minimize, it treats reward as `-service_time` and selects the
+largest score:
+
+```text
+-estimated_mean_service_time
++ alpha * sqrt(2.0 * log(total_observations) / server_observations)
+```
+
+The uncertainty bonus is larger for servers with fewer completed observations.
+Feedback arrives only when a request completes, so UCB first assigns one
+request to every server in sequence; this practical cold-start rule avoids
+repeatedly choosing Server 0 during an initial burst. UCB remains intentionally
+queue-blind: it does not use queue length or latency. It may therefore still
+overload a fast server, even though its exploration behavior differs from
+epsilon-greedy.
 
 The canonical scenario has three capacity-one servers:
 
@@ -87,3 +106,40 @@ The summary averages the p95 result calculated separately in each trial; it
 does not pool all request latencies into one percentile. These results are a
 baseline for future learning-policy work, not evidence that one policy is
 universally best.
+
+## Nonstationary service-time experiment
+
+The separate nonstationary experiment uses the same three initial server
+configurations, arrivals, five policies, and 20 trial seeds as the baseline.
+It changes only hidden simulated service-time means at time `100.0`, just
+before routing the request that arrives at that time:
+
+| Server | Initial mean service time | Mean service time at time 100.0 |
+| --- | ---: | ---: |
+| 0 | 0.8 | 1.8 |
+| 1 | 1.2 | 0.7 |
+| 2 | 1.8 | 1.8 (unchanged) |
+
+The comparison includes `RandomPolicy`, `RoundRobinPolicy`,
+`LeastLoadedPolicy`, `EpsilonGreedyPolicy(epsilon=0.1)`, and
+`UCBPolicy(alpha=1.0)`. Policies are not told when the environment changes;
+they can learn about it only from completed request outcomes. In particular,
+the historical-average ε-greedy and UCB policies may adapt slowly because they
+do not forget their earlier observations. Costs and failure probabilities stay
+fixed so the experiment isolates the effect of changing latency.
+
+Run it from the repository root:
+
+```bash
+python3 experiments/run_regime_change.py
+```
+
+It prints an overall/pre-change/post-change comparison and writes these files
+under `results/regime_change/`:
+
+- `trial_metrics.csv`
+- `summary_metrics.csv`
+- `overall_mean_latency.png`
+- `post_change_mean_latency.png`
+- `post_change_queue_delay.png`
+- `server_usage_by_phase.png`

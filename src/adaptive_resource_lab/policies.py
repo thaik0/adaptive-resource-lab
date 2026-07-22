@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from math import isfinite, log, sqrt
 import random
 from typing import Protocol, Sequence
 
@@ -160,3 +161,111 @@ class EpsilonGreedyPolicy:
         self._estimated_mean_service_times[server_id] = old_mean + (
             outcome.service_time - old_mean
         ) / new_count
+
+
+class UCBPolicy:
+    """Learn intrinsic service speed with delayed upper-confidence feedback.
+
+    Service time is minimized, so the usual UCB reward is represented as
+    ``-service_time``. Among servers with completed observations, this policy
+    maximizes ``-mean_service_time + alpha * sqrt(2 * log(total) / count)``.
+    That is an optimistic lower confidence bound on service time. It is
+    intentionally queue-blind: visible load and queue delay are not inputs.
+
+    Before every server has been selected once, selection follows server
+    sequence order. This practical cold-start rule prevents delayed feedback
+    from repeatedly assigning the initial burst to the first server.
+    """
+
+    def __init__(self, alpha: float = 1.0) -> None:
+        if not isfinite(alpha) or alpha < 0.0:
+            raise ValueError("alpha must be finite and greater than or equal to 0.0")
+
+        self.alpha = alpha
+        self.reset()
+
+    @property
+    def selection_counts(self) -> dict[int, int]:
+        """Return a copy of each server's immediate assignment count."""
+        return dict(self._selection_counts)
+
+    @property
+    def observation_counts(self) -> dict[int, int]:
+        """Return a copy of the completed-outcome count for each server."""
+        return dict(self._observation_counts)
+
+    @property
+    def estimated_mean_service_times(self) -> dict[int, float]:
+        """Return a copy of each server's running mean service time."""
+        return dict(self._estimated_mean_service_times)
+
+    def reset(self) -> None:
+        """Clear assignment and learning state while retaining ``alpha``."""
+        self._selection_counts: dict[int, int] = {}
+        self._observation_counts: dict[int, int] = {}
+        self._estimated_mean_service_times: dict[int, float] = {}
+
+    def select_server(
+        self,
+        request: Request,
+        servers: Sequence[Server],
+        rng: random.Random,
+    ) -> int:
+        """Select a server using delayed-feedback cold start and UCB scores."""
+        if not servers:
+            raise ValueError("cannot select a server from an empty server collection")
+
+        for index, server in enumerate(servers):
+            if self._selection_counts.get(server.config.server_id, 0) == 0:
+                return self._record_selection(index, servers)
+
+        eligible_indexes = [
+            index
+            for index, server in enumerate(servers)
+            if self._observation_counts.get(server.config.server_id, 0) > 0
+        ]
+        if not eligible_indexes:
+            selected_index = min(
+                range(len(servers)),
+                key=lambda index: (
+                    self._selection_counts.get(servers[index].config.server_id, 0),
+                    index,
+                ),
+            )
+            return self._record_selection(selected_index, servers)
+
+        total_observations = sum(self._observation_counts.values())
+        selected_index = max(
+            eligible_indexes,
+            key=lambda index: (
+                self._ucb_score(servers[index].config.server_id, total_observations),
+                -index,
+            ),
+        )
+        return self._record_selection(selected_index, servers)
+
+    def observe(self, outcome: RequestOutcome) -> None:
+        """Update one server's incremental mean service time from a completion."""
+        server_id = outcome.server_id
+        old_count = self._observation_counts.get(server_id, 0)
+        new_count = old_count + 1
+        old_mean = self._estimated_mean_service_times.get(server_id, 0.0)
+
+        self._observation_counts[server_id] = new_count
+        self._estimated_mean_service_times[server_id] = old_mean + (
+            outcome.service_time - old_mean
+        ) / new_count
+
+    def _record_selection(self, index: int, servers: Sequence[Server]) -> int:
+        """Increment the selected server's immediate assignment count."""
+        server_id = servers[index].config.server_id
+        self._selection_counts[server_id] = self._selection_counts.get(server_id, 0) + 1
+        return index
+
+    def _ucb_score(self, server_id: int, total_observations: int) -> float:
+        """Return the optimistic UCB score for one observed server."""
+        observation_count = self._observation_counts[server_id]
+        mean_service_time = self._estimated_mean_service_times[server_id]
+        return -mean_service_time + self.alpha * sqrt(
+            2.0 * log(total_observations) / observation_count
+        )

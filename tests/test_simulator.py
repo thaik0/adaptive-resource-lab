@@ -8,13 +8,16 @@ import pytest
 from adaptive_resource_lab import (
     EpsilonGreedyPolicy,
     LeastLoadedPolicy,
+    MetricsCollector,
     RandomPolicy,
     Request,
     RequestOutcome,
     RoundRobinPolicy,
     Server,
     ServerConfig,
+    ServiceTimeChange,
     Simulator,
+    UCBPolicy,
 )
 
 
@@ -151,6 +154,44 @@ class CompletionRecordingPolicy:
         selected_index = self._next_index % len(servers)
         self._next_index += 1
         return selected_index
+
+
+class ChangeUnawarePolicy:
+    """Accept normal completion feedback but fail on direct change notification."""
+
+    def __init__(self) -> None:
+        self.observed_request_ids: list[int] = []
+
+    def apply_service_time_change(self, new_mean_service_time: float) -> None:
+        raise AssertionError("policies must not receive service-time changes directly")
+
+    def observe(self, outcome: RequestOutcome) -> None:
+        self.observed_request_ids.append(outcome.request_id)
+
+    def select_server(
+        self,
+        request: Request,
+        servers: Sequence[Server],
+        rng: random.Random,
+    ) -> int:
+        return 0
+
+
+class RecordingUCBPolicy(UCBPolicy):
+    """Capture UCB's completed feedback visible at each selection."""
+
+    def __init__(self, alpha: float = 1.0) -> None:
+        super().__init__(alpha=alpha)
+        self.observations_before_selection: list[dict[int, int]] = []
+
+    def select_server(
+        self,
+        request: Request,
+        servers: Sequence[Server],
+        rng: random.Random,
+    ) -> int:
+        self.observations_before_selection.append(self.observation_counts)
+        return super().select_server(request, servers, rng)
 
 
 def test_invalid_policy_returned_index_is_rejected() -> None:
@@ -318,6 +359,34 @@ def test_reusing_a_simulator_resets_and_flushes_epsilon_greedy_learning() -> Non
     assert sum(policy.observation_counts.values()) == len(requests)
 
 
+def test_ucb_receives_delayed_feedback_before_exact_arrivals_and_flushes_it() -> None:
+    seed = 36
+    expected_rng = random.Random(seed)
+    first_service_time = expected_rng.expovariate(1.0)
+    expected_rng.random()
+    second_service_time = expected_rng.expovariate(1.0 / 100.0)
+    policy = RecordingUCBPolicy(alpha=0.0)
+    configs = [make_config(0), ServerConfig(1, 100.0, 0.5, 0.0)]
+    requests = [
+        Request(request_id=0, arrival_time=0.0),
+        Request(request_id=1, arrival_time=0.0),
+        Request(request_id=2, arrival_time=first_service_time),
+    ]
+
+    outcomes = Simulator(configs, policy, seed=seed).run(requests)
+    repeated_policy = UCBPolicy(alpha=0.0)
+    repeated_outcomes = Simulator(configs, repeated_policy, seed=seed).run(requests)
+
+    assert second_service_time > first_service_time
+    assert [outcome.request_id for outcome in outcomes] == [0, 1, 2]
+    assert [outcome.server_id for outcome in outcomes] == [0, 1, 0]
+    assert policy.observations_before_selection == [{}, {}, {0: 1}]
+    assert policy.selection_counts == {0: 2, 1: 1}
+    assert policy.observation_counts == {0: 2, 1: 1}
+    assert outcomes == repeated_outcomes
+    assert policy.observation_counts == repeated_policy.observation_counts
+
+
 def test_reusing_a_simulator_clears_queue_state_before_the_next_run() -> None:
     simulator = Simulator([make_config(0)], RoundRobinPolicy(), seed=35)
     simulator.run([Request(request_id=0, arrival_time=0.0)])
@@ -337,3 +406,161 @@ def test_server_inputs_are_copied_as_configuration_not_mutated() -> None:
 
     assert source_server.next_available_time == 0.0
     assert source_server.state.completed_requests == 0
+
+
+def test_service_time_change_before_and_exactly_at_arrivals_affects_sampling() -> None:
+    seed = 41
+    expected_rng = random.Random(seed)
+    first_service_time = expected_rng.expovariate(1.0 / 2.0)
+    expected_rng.random()
+    second_service_time = expected_rng.expovariate(1.0 / 3.0)
+    expected_rng.random()
+    simulator = Simulator(
+        [make_config(0)],
+        RoundRobinPolicy(),
+        seed=seed,
+        service_time_changes=[
+            ServiceTimeChange(time=0.5, server_id=0, new_mean_service_time=2.0),
+            ServiceTimeChange(time=1.0, server_id=0, new_mean_service_time=3.0),
+        ],
+    )
+
+    outcomes = simulator.run(
+        [
+            Request(request_id=0, arrival_time=0.5),
+            Request(request_id=1, arrival_time=1.0),
+        ]
+    )
+
+    assert [outcome.service_time for outcome in outcomes] == pytest.approx(
+        [first_service_time, second_service_time]
+    )
+    assert simulator.servers[0].config.mean_service_time == 1.0
+
+
+def test_service_time_change_after_assignment_does_not_alter_sampled_service_time() -> None:
+    seed = 42
+    expected_rng = random.Random(seed)
+    old_service_time = expected_rng.expovariate(1.0)
+    expected_rng.random()
+    new_service_time = expected_rng.expovariate(1.0 / 4.0)
+    expected_rng.random()
+    simulator = Simulator(
+        [make_config(0)],
+        RoundRobinPolicy(),
+        seed=seed,
+        service_time_changes=[
+            ServiceTimeChange(time=0.1, server_id=0, new_mean_service_time=4.0)
+        ],
+    )
+
+    outcomes = simulator.run(
+        [
+            Request(request_id=0, arrival_time=0.0),
+            Request(request_id=1, arrival_time=1.0),
+        ]
+    )
+
+    assert outcomes[0].service_time == pytest.approx(old_service_time)
+    assert outcomes[1].service_time == pytest.approx(new_service_time)
+
+
+def test_multiple_equal_time_changes_keep_caller_order() -> None:
+    seed = 43
+    expected_rng = random.Random(seed)
+    expected_service_time = expected_rng.expovariate(1.0 / 3.0)
+    expected_rng.random()
+    simulator = Simulator(
+        [make_config(0)],
+        RoundRobinPolicy(),
+        seed=seed,
+        service_time_changes=[
+            ServiceTimeChange(time=0.0, server_id=0, new_mean_service_time=2.0),
+            ServiceTimeChange(time=0.0, server_id=0, new_mean_service_time=3.0),
+        ],
+    )
+
+    outcome = simulator.run([Request(request_id=0, arrival_time=0.0)])[0]
+
+    assert outcome.service_time == pytest.approx(expected_service_time)
+
+
+def test_out_of_order_or_unknown_service_time_changes_are_rejected() -> None:
+    with pytest.raises(ValueError, match="unknown server ID"):
+        Simulator(
+            [make_config(0)],
+            RoundRobinPolicy(),
+            service_time_changes=[
+                ServiceTimeChange(time=0.0, server_id=1, new_mean_service_time=2.0)
+            ],
+        )
+    with pytest.raises(ValueError, match="nondecreasing time order"):
+        Simulator(
+            [make_config(0)],
+            RoundRobinPolicy(),
+            service_time_changes=[
+                ServiceTimeChange(time=1.0, server_id=0, new_mean_service_time=2.0),
+                ServiceTimeChange(time=0.0, server_id=0, new_mean_service_time=3.0),
+            ],
+        )
+
+
+def test_service_time_schedule_is_copied_and_reapplied_on_simulator_reuse() -> None:
+    seed = 44
+    changes = [ServiceTimeChange(time=0.0, server_id=0, new_mean_service_time=2.0)]
+    simulator = Simulator(
+        [make_config(0)], RoundRobinPolicy(), seed=seed, service_time_changes=changes
+    )
+    changes.clear()
+    requests = [Request(request_id=0, arrival_time=0.0)]
+
+    first = simulator.run(requests)
+    second = simulator.run(requests)
+
+    assert first == second
+    assert simulator.servers[0].config.mean_service_time == 1.0
+    assert simulator.servers[0]._current_mean_service_time == 2.0
+
+
+def test_policy_is_not_notified_of_changes_and_observes_only_completed_outcomes() -> None:
+    policy = ChangeUnawarePolicy()
+    outcomes = Simulator(
+        [make_config(0)],
+        policy,
+        seed=46,
+        service_time_changes=[
+            ServiceTimeChange(time=0.0, server_id=0, new_mean_service_time=2.0)
+        ],
+    ).run(
+        [
+            Request(request_id=0, arrival_time=0.0),
+            Request(request_id=1, arrival_time=0.1),
+        ]
+    )
+
+    assert policy.observed_request_ids == [outcome.request_id for outcome in sorted(
+        outcomes, key=lambda outcome: outcome.completion_time
+    )]
+
+
+def test_no_service_time_changes_preserve_outcomes_metrics_and_feedback_order() -> None:
+    requests = [Request(request_id=index, arrival_time=index * 0.4) for index in range(5)]
+    first_policy = CompletionRecordingPolicy()
+    second_policy = CompletionRecordingPolicy()
+    first_collector = MetricsCollector()
+    second_collector = MetricsCollector()
+
+    first_outcomes = Simulator(
+        [make_config(0), make_config(1)], first_policy, seed=45
+    ).run(requests, metrics_collector=first_collector)
+    second_outcomes = Simulator(
+        [make_config(0), make_config(1)],
+        second_policy,
+        seed=45,
+        service_time_changes=[],
+    ).run(requests, metrics_collector=second_collector)
+
+    assert second_outcomes == first_outcomes
+    assert [outcome.request_id for outcome in second_outcomes] == [0, 1, 2, 3, 4]
+    assert second_collector.summary() == first_collector.summary()
+    assert second_policy.observed_request_ids == first_policy.observed_request_ids

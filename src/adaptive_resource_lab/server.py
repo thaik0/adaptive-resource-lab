@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 from collections import deque
+from math import isfinite
 
 from .models import Request, RequestOutcome, ServerConfig, ServerState
 
@@ -21,12 +22,22 @@ class Server:
         self.state = ServerState()
         self.next_available_time = 0.0
         self._pending_completion_times: deque[float] = deque()
+        self._current_mean_service_time = config.mean_service_time
 
     def reset(self) -> None:
         """Restore the server's mutable simulation state to its initial values."""
         self.state = ServerState()
         self.next_available_time = 0.0
         self._pending_completion_times.clear()
+        self._current_mean_service_time = self.config.mean_service_time
+
+    def apply_service_time_change(self, new_mean_service_time: float) -> None:
+        """Update the hidden mean used to sample future request service times."""
+        if not isfinite(new_mean_service_time) or new_mean_service_time <= 0:
+            raise ValueError(
+                "new_mean_service_time must be finite and greater than zero"
+            )
+        self._current_mean_service_time = new_mean_service_time
 
     def refresh_state(self, current_time: float) -> None:
         """Discard completed work and update queue counts at ``current_time``.
@@ -58,7 +69,7 @@ class Server:
         self.refresh_state(request.arrival_time)
         start_time = max(request.arrival_time, self.next_available_time)
         queue_delay = start_time - request.arrival_time
-        mean_service_time = self.config.mean_service_time * request.size
+        mean_service_time = self._current_mean_service_time * request.size
         service_time = rng.expovariate(1.0 / mean_service_time)
         succeeded = rng.random() >= self.config.failure_probability
         completion_time = start_time + service_time
