@@ -138,6 +138,22 @@ class ExperimentResult:
     summaries: tuple[PolicySummary, ...]
 
 
+def build_policy(policy_name: str) -> RoutingPolicy:
+    """Build a fresh canonical policy selected by its display name.
+
+    Each trial receives a new policy instance so learned state cannot leak
+    between policy/trial combinations. The regime-change experiment reuses
+    this same canonical policy set.
+    """
+    try:
+        return POLICY_FACTORIES[policy_name]()
+    except KeyError as error:
+        valid_names = ", ".join(POLICY_NAMES)
+        raise ValueError(
+            f"unknown policy {policy_name!r}; expected one of {valid_names}"
+        ) from error
+
+
 def build_server_configs() -> list[ServerConfig]:
     """Build fresh configurations for the fixed three-server baseline scenario."""
     return [
@@ -189,12 +205,8 @@ def run_trial(
     trial: int = 0,
     requests: Sequence[Request] | None = None,
 ) -> TrialResult:
-    """Run one fresh policy, simulator, server set, and collector."""
-    try:
-        policy = POLICY_FACTORIES[policy_name]()
-    except KeyError as error:
-        valid_names = ", ".join(POLICY_NAMES)
-        raise ValueError(f"unknown policy {policy_name!r}; expected one of {valid_names}") from error
+    """Run one independently seeded trial of the stationary scenario."""
+    policy = build_policy(policy_name)
 
     workload = build_requests() if requests is None else list(requests)
     simulator = Simulator(build_server_configs(), policy=policy, seed=seed)

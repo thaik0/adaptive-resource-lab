@@ -35,7 +35,12 @@ class SimulationMetrics:
 
 
 class MetricsCollector:
-    """Incrementally collect aggregate statistics from request outcomes."""
+    """Incrementally summarize outcomes without influencing routing.
+
+    Total latency is queue delay plus service time. The collector records
+    outcomes at assignment time when supplied to ``Simulator.run``; this is
+    independent of delayed policy feedback, which arrives at completion.
+    """
 
     def __init__(self) -> None:
         self.reset()

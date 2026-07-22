@@ -8,7 +8,11 @@ from math import isclose, isfinite
 
 @dataclass
 class Request:
-    """Describes a request as it arrives at the system."""
+    """Describes a request when it arrives at the system.
+
+    ``arrival_time`` is when routing is considered, not when service begins.
+    A queued request can therefore have a later outcome ``start_time``.
+    """
 
     request_id: int
     arrival_time: float
@@ -54,7 +58,11 @@ class ServerConfig:
 
 @dataclass(frozen=True)
 class ServiceTimeChange:
-    """One deterministic change to a server's hidden service-time mean."""
+    """One deterministic change to a server's hidden service-time mean.
+
+    The change affects service-time samples for assignments made at or after
+    ``time``. Work already assigned keeps its originally sampled duration.
+    """
 
     time: float
     server_id: int
@@ -76,7 +84,11 @@ class ServiceTimeChange:
 
 @dataclass
 class ServerState:
-    """Tracks mutable request counters for one server."""
+    """Tracks policy-visible request counters for one server.
+
+    Active and queued counts describe unfinished work at the latest refresh;
+    they do not reveal service-time parameters or future sampled durations.
+    """
 
     queued_requests: int = 0
     active_requests: int = 0
@@ -101,7 +113,11 @@ class ServerState:
 
 @dataclass
 class RequestOutcome:
-    """Records the completed result of processing a request on a server."""
+    """Records a request's assignment and eventual completion details.
+
+    ``start_time`` is when service actually begins after waiting in the queue.
+    ``completion_time`` is when delayed policy feedback becomes available.
+    """
 
     request_id: int
     server_id: int
