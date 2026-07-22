@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 from collections.abc import Sequence
+from heapq import heappop, heappush
 
 from .metrics import MetricsCollector
 from .models import Request, RequestOutcome, ServerConfig
@@ -52,7 +53,16 @@ class Simulator:
         self._reset_for_run()
 
         outcomes: list[RequestOutcome] = []
+        pending_feedback: list[tuple[float, int, RequestOutcome]] = []
+        feedback_sequence = 0
         for request in sorted(requests, key=lambda item: item.arrival_time):
+            while (
+                pending_feedback
+                and pending_feedback[0][0] <= request.arrival_time
+            ):
+                _, _, completed_outcome = heappop(pending_feedback)
+                self._observe(completed_outcome)
+
             for server in self.servers:
                 server.refresh_state(request.arrival_time)
             server_index = self.policy.select_server(request, self.servers, self._rng)
@@ -69,6 +79,15 @@ class Simulator:
             if metrics_collector is not None:
                 metrics_collector.record(outcome)
             outcomes.append(outcome)
+            heappush(
+                pending_feedback,
+                (outcome.completion_time, feedback_sequence, outcome),
+            )
+            feedback_sequence += 1
+
+        while pending_feedback:
+            _, _, completed_outcome = heappop(pending_feedback)
+            self._observe(completed_outcome)
 
         return outcomes
 
@@ -81,6 +100,16 @@ class Simulator:
         reset = getattr(self.policy, "reset", None)
         if callable(reset):
             reset()
+
+    def _observe(self, outcome: RequestOutcome) -> None:
+        """Deliver completed feedback when the policy supports observations.
+
+        ``getattr`` retains runtime compatibility with small custom policies
+        written before ``RoutingPolicy.observe`` was introduced.
+        """
+        observe = getattr(self.policy, "observe", None)
+        if callable(observe):
+            observe(outcome)
 
     def _validate_servers(self) -> None:
         """Check the server collection before a run."""

@@ -2,12 +2,19 @@
 
 from .metrics import MetricsCollector, SimulationMetrics
 from .models import Request, RequestOutcome, ServerConfig, ServerState
-from .policies import LeastLoadedPolicy, RandomPolicy, RoundRobinPolicy, RoutingPolicy
+from .policies import (
+    EpsilonGreedyPolicy,
+    LeastLoadedPolicy,
+    RandomPolicy,
+    RoundRobinPolicy,
+    RoutingPolicy,
+)
 from .server import Server
 from .simulator import Simulator
 
 __all__ = [
     "MetricsCollector",
+    "EpsilonGreedyPolicy",
     "LeastLoadedPolicy",
     "RandomPolicy",
     "Request",

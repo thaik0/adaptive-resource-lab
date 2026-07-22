@@ -6,9 +6,11 @@ from collections.abc import Sequence
 import pytest
 
 from adaptive_resource_lab import (
+    EpsilonGreedyPolicy,
     LeastLoadedPolicy,
     RandomPolicy,
     Request,
+    RequestOutcome,
     RoundRobinPolicy,
     Server,
     ServerConfig,
@@ -123,6 +125,34 @@ class InitialBurstThenLeastLoadedPolicy:
         return self._least_loaded.select_server(request, servers, rng)
 
 
+class CompletionRecordingPolicy:
+    """Alternate servers while recording delayed completion feedback."""
+
+    def __init__(self) -> None:
+        self._next_index = 0
+        self.observed_request_ids: list[int] = []
+        self.observed_before_selection: list[tuple[int, ...]] = []
+
+    def reset(self) -> None:
+        self._next_index = 0
+        self.observed_request_ids.clear()
+        self.observed_before_selection.clear()
+
+    def observe(self, outcome: RequestOutcome) -> None:
+        self.observed_request_ids.append(outcome.request_id)
+
+    def select_server(
+        self,
+        request: Request,
+        servers: Sequence[Server],
+        rng: random.Random,
+    ) -> int:
+        self.observed_before_selection.append(tuple(self.observed_request_ids))
+        selected_index = self._next_index % len(servers)
+        self._next_index += 1
+        return selected_index
+
+
 def test_invalid_policy_returned_index_is_rejected() -> None:
     simulator = Simulator([make_config(0)], InvalidIndexPolicy(), seed=25)
 
@@ -149,6 +179,42 @@ def test_policies_observe_all_server_queues_refreshed_at_each_arrival() -> None:
         ((1, 0), (0, 0)),
         ((1, 0), (0, 0)),
     ]
+
+
+def test_policy_feedback_arrives_at_or_before_the_next_request_arrival() -> None:
+    seed = 36
+    expected_rng = random.Random(seed)
+    first_completion_time = expected_rng.expovariate(1.0)
+    expected_rng.random()
+    policy = CompletionRecordingPolicy()
+    simulator = Simulator([make_config(0), make_config(1)], policy, seed=seed)
+
+    outcomes = simulator.run(
+        [
+            Request(request_id=0, arrival_time=0.0),
+            Request(request_id=1, arrival_time=first_completion_time),
+        ]
+    )
+
+    assert [outcome.request_id for outcome in outcomes] == [0, 1]
+    assert policy.observed_before_selection == [(), (0,)]
+    assert policy.observed_request_ids == [0, 1]
+
+
+def test_remaining_policy_feedback_is_flushed_in_completion_time_order() -> None:
+    policy = CompletionRecordingPolicy()
+    simulator = Simulator([make_config(0), make_config(1)], policy, seed=0)
+
+    outcomes = simulator.run(
+        [
+            Request(request_id=0, arrival_time=0.0),
+            Request(request_id=1, arrival_time=0.0),
+        ]
+    )
+
+    assert outcomes[1].completion_time < outcomes[0].completion_time
+    assert policy.observed_before_selection == [(), ()]
+    assert policy.observed_request_ids == [1, 0]
 
 
 def test_simulator_keeps_queue_states_independent_across_servers() -> None:
@@ -236,6 +302,20 @@ def test_reusing_a_simulator_resets_servers_rng_and_round_robin_policy() -> None
 
     assert second == first
     assert [outcome.server_id for outcome in second] == [0, 1, 0]
+
+
+def test_reusing_a_simulator_resets_and_flushes_epsilon_greedy_learning() -> None:
+    policy = EpsilonGreedyPolicy(epsilon=0.0)
+    simulator = Simulator([make_config(0), make_config(1)], policy, seed=38)
+    requests = [Request(request_id=index, arrival_time=float(index)) for index in range(4)]
+
+    first = simulator.run(requests)
+    first_counts = policy.observation_counts
+    second = simulator.run(requests)
+
+    assert first == second
+    assert sum(first_counts.values()) == len(requests)
+    assert sum(policy.observation_counts.values()) == len(requests)
 
 
 def test_reusing_a_simulator_clears_queue_state_before_the_next_run() -> None:
