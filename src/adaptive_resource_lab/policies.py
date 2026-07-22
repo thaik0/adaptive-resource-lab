@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from math import isfinite, log, sqrt
 import random
 from typing import Protocol, Sequence
@@ -268,4 +269,176 @@ class UCBPolicy:
         mean_service_time = self._estimated_mean_service_times[server_id]
         return -mean_service_time + self.alpha * sqrt(
             2.0 * log(total_observations) / observation_count
+        )
+
+
+class SlidingWindowUCBPolicy:
+    """Learn service speed with UCB scores over recent completion feedback.
+
+    The window contains the most recent completed outcomes globally, in the
+    order that feedback reaches the policy. This lets estimates forget stale
+    service times after a regime change, while intentionally remaining
+    queue-blind: a server believed to be fast can still receive too much work.
+    """
+
+    def __init__(self, alpha: float = 1.0, window_size: int = 50) -> None:
+        if not isfinite(alpha) or alpha < 0.0:
+            raise ValueError("alpha must be finite and greater than or equal to 0.0")
+        if isinstance(window_size, bool) or not isinstance(window_size, int):
+            raise TypeError("window_size must be an integer")
+        if window_size < 1:
+            raise ValueError("window_size must be at least 1")
+
+        self.alpha = alpha
+        self.window_size = window_size
+        self.reset()
+
+    @property
+    def selection_counts(self) -> dict[int, int]:
+        """Return copied lifetime assignment counts by server ID."""
+        return dict(self._selection_counts)
+
+    @property
+    def observation_counts(self) -> dict[int, int]:
+        """Return copied lifetime completed-outcome counts by server ID."""
+        return dict(self._observation_counts)
+
+    @property
+    def pending_counts(self) -> dict[int, int]:
+        """Return copied counts of selected requests awaiting feedback."""
+        return dict(self._pending_counts)
+
+    @property
+    def window_observation_counts(self) -> dict[int, int]:
+        """Return copied completed-outcome counts in the current window."""
+        return dict(self._window_observation_counts)
+
+    @property
+    def estimated_mean_service_times(self) -> dict[int, float]:
+        """Return copied service-time means calculated from the current window."""
+        return {
+            server_id: self._window_service_time_sums[server_id] / count
+            for server_id, count in self._window_observation_counts.items()
+        }
+
+    @property
+    def observation_window(self) -> tuple[tuple[int, float], ...]:
+        """Return an immutable snapshot of ``(server_id, service_time)`` feedback."""
+        return tuple(self._observation_window)
+
+    def reset(self) -> None:
+        """Clear learned and delayed-feedback state while retaining configuration."""
+        self._selection_counts: dict[int, int] = {}
+        self._observation_counts: dict[int, int] = {}
+        self._pending_counts: dict[int, int] = {}
+        self._window_observation_counts: dict[int, int] = {}
+        self._window_service_time_sums: dict[int, float] = {}
+        self._observation_window: deque[tuple[int, float]] = deque()
+
+    def select_server(
+        self,
+        request: Request,
+        servers: Sequence[Server],
+        rng: random.Random,
+    ) -> int:
+        """Select with a cold start, window refreshes, then recent UCB scores."""
+        if not servers:
+            raise ValueError("cannot select a server from an empty server collection")
+
+        for index, server in enumerate(servers):
+            server_id = server.config.server_id
+            if self._selection_counts.get(server_id, 0) == 0:
+                return self._record_selection(index, servers)
+
+        for index, server in enumerate(servers):
+            server_id = server.config.server_id
+            if (
+                self._window_observation_counts.get(server_id, 0) == 0
+                and self._pending_counts.get(server_id, 0) == 0
+            ):
+                return self._record_selection(index, servers)
+
+        eligible_indexes = [
+            index
+            for index, server in enumerate(servers)
+            if self._window_observation_counts.get(server.config.server_id, 0) > 0
+        ]
+        if not eligible_indexes:
+            selected_index = min(
+                range(len(servers)),
+                key=lambda index: (
+                    self._pending_counts.get(servers[index].config.server_id, 0),
+                    self._selection_counts.get(servers[index].config.server_id, 0),
+                    index,
+                ),
+            )
+            return self._record_selection(selected_index, servers)
+
+        total_window_observations = len(self._observation_window)
+        selected_index = max(
+            eligible_indexes,
+            key=lambda index: (
+                self._ucb_score(
+                    servers[index].config.server_id, total_window_observations
+                ),
+                -index,
+            ),
+        )
+        return self._record_selection(selected_index, servers)
+
+    def observe(self, outcome: RequestOutcome) -> None:
+        """Record one completed outcome and evict stale global-window feedback."""
+        server_id = outcome.server_id
+        pending_count = self._pending_counts.get(server_id, 0)
+        if pending_count == 0:
+            raise ValueError(
+                "cannot observe an outcome for server "
+                f"{server_id} because its pending count would become negative"
+            )
+
+        self._pending_counts[server_id] = pending_count - 1
+        self._observation_counts[server_id] = (
+            self._observation_counts.get(server_id, 0) + 1
+        )
+        self._add_window_observation(server_id, outcome.service_time)
+
+    def _record_selection(self, index: int, servers: Sequence[Server]) -> int:
+        """Record an immediate assignment and its pending future feedback."""
+        server_id = servers[index].config.server_id
+        self._selection_counts[server_id] = self._selection_counts.get(server_id, 0) + 1
+        self._pending_counts[server_id] = self._pending_counts.get(server_id, 0) + 1
+        return index
+
+    def _add_window_observation(self, server_id: int, service_time: float) -> None:
+        """Add feedback, then incrementally evict the oldest global observation."""
+        self._observation_window.append((server_id, service_time))
+        self._window_observation_counts[server_id] = (
+            self._window_observation_counts.get(server_id, 0) + 1
+        )
+        self._window_service_time_sums[server_id] = (
+            self._window_service_time_sums.get(server_id, 0.0) + service_time
+        )
+
+        if len(self._observation_window) > self.window_size:
+            evicted_server_id, evicted_service_time = self._observation_window.popleft()
+            remaining_count = self._window_observation_counts[evicted_server_id] - 1
+            remaining_sum = (
+                self._window_service_time_sums[evicted_server_id]
+                - evicted_service_time
+            )
+            if remaining_count == 0:
+                del self._window_observation_counts[evicted_server_id]
+                del self._window_service_time_sums[evicted_server_id]
+            else:
+                self._window_observation_counts[evicted_server_id] = remaining_count
+                self._window_service_time_sums[evicted_server_id] = remaining_sum
+
+    def _ucb_score(self, server_id: int, total_window_observations: int) -> float:
+        """Return the recent-window UCB score for one currently observed server."""
+        observation_count = self._window_observation_counts[server_id]
+        mean_service_time = (
+            self._window_service_time_sums[server_id] / observation_count
+        )
+        return -mean_service_time + self.alpha * sqrt(
+            2.0 * log(total_window_observations) / observation_count
         )

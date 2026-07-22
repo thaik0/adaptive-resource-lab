@@ -11,6 +11,7 @@ from adaptive_resource_lab import (
     RoundRobinPolicy,
     Server,
     ServerConfig,
+    SlidingWindowUCBPolicy,
     UCBPolicy,
 )
 
@@ -484,3 +485,237 @@ def test_ucb_is_rng_independent_and_reset_restores_cold_start_order() -> None:
     )
 
     assert (first, second, reset_first) == (0, 1, 0)
+
+
+@pytest.mark.parametrize("alpha", (-0.1, float("inf"), float("-inf"), float("nan")))
+def test_sliding_window_ucb_rejects_negative_or_nonfinite_alpha(alpha: float) -> None:
+    with pytest.raises(ValueError, match="alpha"):
+        SlidingWindowUCBPolicy(alpha=alpha)
+
+
+@pytest.mark.parametrize("window_size", (0, -1))
+def test_sliding_window_ucb_rejects_window_sizes_below_one(window_size: int) -> None:
+    with pytest.raises(ValueError, match="window_size"):
+        SlidingWindowUCBPolicy(window_size=window_size)
+
+
+@pytest.mark.parametrize("window_size", (1.0, "3", True, False))
+def test_sliding_window_ucb_rejects_noninteger_or_boolean_window_sizes(
+    window_size: object,
+) -> None:
+    with pytest.raises(TypeError, match="window_size"):
+        SlidingWindowUCBPolicy(window_size=window_size)  # type: ignore[arg-type]
+
+
+def test_sliding_window_ucb_accepts_defaults_zero_alpha_and_minimum_window() -> None:
+    assert SlidingWindowUCBPolicy().alpha == 1.0
+    assert SlidingWindowUCBPolicy().window_size == 50
+    assert SlidingWindowUCBPolicy(alpha=0.0, window_size=1).alpha == 0.0
+
+
+def test_sliding_window_ucb_rejects_an_empty_server_collection() -> None:
+    with pytest.raises(ValueError, match="empty server collection"):
+        SlidingWindowUCBPolicy().select_server(
+            Request(request_id=0, arrival_time=0.0), [], random.Random(0)
+        )
+
+
+def _make_pending_selections(
+    policy: SlidingWindowUCBPolicy,
+    servers: list[Server],
+    count: int,
+) -> None:
+    """Record a known number of policy selections before controlled feedback."""
+    request = Request(request_id=0, arrival_time=0.0)
+    for _ in range(count):
+        policy.select_server(request, servers, random.Random(0))
+
+
+def test_sliding_window_ucb_keeps_completion_order_and_evicts_globally_oldest() -> None:
+    policy = SlidingWindowUCBPolicy(window_size=3)
+    servers = make_servers(3)
+    _make_pending_selections(policy, servers, 4)
+
+    for server_id, service_time in ((0, 1.0), (1, 2.0), (0, 3.0), (2, 4.0)):
+        policy.observe(make_outcome(server_id, service_time))
+
+    assert policy.observation_window == ((1, 2.0), (0, 3.0), (2, 4.0))
+    assert policy.window_observation_counts == {1: 1, 0: 1, 2: 1}
+    assert policy.estimated_mean_service_times == {1: 2.0, 0: 3.0, 2: 4.0}
+    assert policy.observation_counts == {0: 2, 1: 1, 2: 1}
+    assert len(policy.observation_window) == 3
+
+
+def test_sliding_window_ucb_eviction_updates_statistics_and_removes_empty_server() -> None:
+    policy = SlidingWindowUCBPolicy(window_size=3)
+    servers = make_servers(3)
+    _make_pending_selections(policy, servers, 3)
+
+    for server_id, service_time in ((0, 5.0), (1, 1.0), (2, 3.0)):
+        policy.observe(make_outcome(server_id, service_time))
+
+    _make_pending_selections(policy, servers, 1)
+    policy.observe(make_outcome(1, 4.0))
+
+    assert policy.observation_window == ((1, 1.0), (2, 3.0), (1, 4.0))
+    assert policy.window_observation_counts == {1: 2, 2: 1}
+    assert policy.estimated_mean_service_times == {1: 2.5, 2: 3.0}
+    assert policy.observation_counts == {0: 1, 1: 2, 2: 1}
+
+
+def test_sliding_window_ucb_returns_copied_diagnostics_and_immutable_window() -> None:
+    policy = SlidingWindowUCBPolicy(window_size=3)
+    servers = make_servers(2)
+    _make_pending_selections(policy, servers, 2)
+    policy.observe(make_outcome(0, 2.0))
+
+    selection_counts = policy.selection_counts
+    observation_counts = policy.observation_counts
+    pending_counts = policy.pending_counts
+    window_counts = policy.window_observation_counts
+    estimates = policy.estimated_mean_service_times
+    selection_counts[0] = 100
+    observation_counts[0] = 100
+    pending_counts[1] = 100
+    window_counts[0] = 100
+    estimates[0] = 100.0
+
+    assert policy.observation_window == ((0, 2.0),)
+    assert policy.selection_counts == {0: 1, 1: 1}
+    assert policy.observation_counts == {0: 1}
+    assert policy.pending_counts == {0: 0, 1: 1}
+    assert policy.window_observation_counts == {0: 1}
+    assert policy.estimated_mean_service_times == {0: 2.0}
+
+
+def test_sliding_window_ucb_cold_start_and_pending_feedback_are_explicit() -> None:
+    policy = SlidingWindowUCBPolicy()
+    servers = [
+        Server(ServerConfig(20, 1.0, 0.0, 0.0)),
+        Server(ServerConfig(10, 1.0, 0.0, 0.0)),
+        Server(ServerConfig(30, 1.0, 0.0, 0.0)),
+    ]
+    request = Request(request_id=0, arrival_time=0.0)
+
+    selections = [
+        policy.select_server(request, servers, random.Random(index))
+        for index in range(3)
+    ]
+
+    assert selections == [0, 1, 2]
+    assert policy.selection_counts == {20: 1, 10: 1, 30: 1}
+    assert policy.pending_counts == {20: 1, 10: 1, 30: 1}
+    policy.observe(make_outcome(10, 1.0))
+    assert policy.pending_counts == {20: 1, 10: 0, 30: 1}
+
+    with pytest.raises(ValueError, match="pending count"):
+        policy.observe(make_outcome(10, 1.0))
+
+    assert policy.pending_counts == {20: 1, 10: 0, 30: 1}
+
+
+def test_sliding_window_ucb_waits_for_pending_refresh_feedback_then_refreshes() -> None:
+    policy = SlidingWindowUCBPolicy(window_size=1)
+    servers = make_servers(2)
+    request = Request(request_id=0, arrival_time=0.0)
+
+    assert policy.select_server(request, servers, random.Random(0)) == 0
+    assert policy.select_server(request, servers, random.Random(0)) == 1
+    policy.observe(make_outcome(0, 1.0))
+    policy.observe(make_outcome(1, 2.0))
+
+    assert policy.observation_window == ((1, 2.0),)
+    assert policy.select_server(request, servers, random.Random(0)) == 0
+    assert policy.pending_counts == {0: 1, 1: 0}
+    assert policy.select_server(request, servers, random.Random(0)) == 1
+    assert policy.pending_counts == {0: 1, 1: 1}
+
+
+def test_sliding_window_ucb_uses_deterministic_fallback_when_all_feedback_is_pending() -> None:
+    policy = SlidingWindowUCBPolicy()
+    servers = make_servers(3)
+    request = Request(request_id=0, arrival_time=0.0)
+
+    for expected_index in range(3):
+        assert policy.select_server(request, servers, random.Random(0)) == expected_index
+
+    assert policy.select_server(request, servers, random.Random(0)) == 0
+    assert policy.pending_counts == {0: 2, 1: 1, 2: 1}
+
+
+def test_sliding_window_ucb_scores_recent_means_and_uncertainty_only() -> None:
+    policy = SlidingWindowUCBPolicy(alpha=1.0, window_size=10)
+    servers = make_servers(3)
+    _make_pending_selections(policy, servers, 4)
+    for server_id, service_time in ((0, 1.0), (0, 1.0), (1, 1.0), (2, 10.0)):
+        policy.observe(make_outcome(server_id, service_time))
+
+    assert policy.select_server(Request(0, 0.0), servers, ForbiddenRng()) == 1  # type: ignore[arg-type]
+
+    greedy_policy = SlidingWindowUCBPolicy(alpha=0.0, window_size=10)
+    _make_pending_selections(greedy_policy, servers, 3)
+    for server_id, service_time in ((0, 3.0), (1, 1.0), (2, 2.0)):
+        greedy_policy.observe(make_outcome(server_id, service_time))
+    assert greedy_policy.select_server(Request(0, 0.0), servers, ForbiddenRng()) == 1  # type: ignore[arg-type]
+
+
+def test_sliding_window_ucb_breaks_equal_scores_by_sequence_index() -> None:
+    policy = SlidingWindowUCBPolicy(alpha=1.0, window_size=10)
+    servers = make_servers(2)
+    _make_pending_selections(policy, servers, 2)
+    policy.observe(make_outcome(0, 1.0))
+    policy.observe(make_outcome(1, 1.0))
+
+    assert policy.select_server(Request(0, 0.0), servers, ForbiddenRng()) == 0  # type: ignore[arg-type]
+
+
+def test_sliding_window_ucb_scores_ignore_lifetime_observations_outside_window() -> None:
+    policy = SlidingWindowUCBPolicy(alpha=0.0, window_size=2)
+    servers = make_servers(2)
+    _make_pending_selections(policy, servers, 3)
+    policy.observe(make_outcome(0, 1.0))
+    policy.observe(make_outcome(0, 100.0))
+    policy.observe(make_outcome(1, 2.0))
+
+    assert policy.observation_counts == {0: 2, 1: 1}
+    assert policy.observation_window == ((0, 100.0), (1, 2.0))
+    assert policy.select_server(Request(0, 0.0), servers, ForbiddenRng()) == 1  # type: ignore[arg-type]
+
+
+def test_sliding_window_ucb_eviction_changes_scores_and_ignores_server_state() -> None:
+    policy = SlidingWindowUCBPolicy(alpha=0.0, window_size=2)
+    servers = [
+        Server(ServerConfig(0, 100.0, 0.0, 0.0)),
+        Server(ServerConfig(1, 0.01, 0.0, 0.0)),
+    ]
+    servers[0].state.active_requests = 1
+    servers[0].state.queued_requests = 100
+    _make_pending_selections(policy, servers, 3)
+    policy.observe(make_outcome(0, 1.0, queue_delay=100.0))
+    policy.observe(make_outcome(1, 2.0))
+
+    assert policy.select_server(Request(0, 0.0), servers, ForbiddenRng()) == 0  # type: ignore[arg-type]
+
+    policy.observe(make_outcome(0, 10.0))
+    assert policy.observation_window == ((1, 2.0), (0, 10.0))
+    assert policy.select_server(Request(0, 0.0), servers, ForbiddenRng()) == 1  # type: ignore[arg-type]
+
+
+def test_sliding_window_ucb_records_failed_outcomes_and_reset_restores_cold_start() -> None:
+    policy = SlidingWindowUCBPolicy(alpha=0.5, window_size=3)
+    servers = make_servers(2)
+    _make_pending_selections(policy, servers, 2)
+    policy.observe(make_outcome(0, 3.0, succeeded=False, start_time=8.0, queue_delay=50.0))
+
+    assert policy.estimated_mean_service_times == {0: 3.0}
+    policy.reset()
+
+    assert policy.alpha == 0.5
+    assert policy.window_size == 3
+    assert policy.selection_counts == {}
+    assert policy.observation_counts == {}
+    assert policy.pending_counts == {}
+    assert policy.window_observation_counts == {}
+    assert policy.estimated_mean_service_times == {}
+    assert policy.observation_window == ()
+    assert policy.select_server(Request(0, 0.0), servers, ForbiddenRng()) == 0  # type: ignore[arg-type]

@@ -252,7 +252,9 @@ def write_trial_metrics_csv(trial_results: Iterable[TrialResult], path: Path) ->
     """Write one stable metrics record for each policy trial."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8") as output_file:
-        writer = csv.DictWriter(output_file, fieldnames=TRIAL_FIELDNAMES)
+        writer = csv.DictWriter(
+            output_file, fieldnames=TRIAL_FIELDNAMES, lineterminator="\n"
+        )
         writer.writeheader()
         for result in trial_results:
             writer.writerow(result.to_row())
@@ -262,7 +264,9 @@ def write_summary_metrics_csv(summaries: Iterable[PolicySummary], path: Path) ->
     """Write stable, per-policy means and sample standard deviations."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8") as output_file:
-        writer = csv.DictWriter(output_file, fieldnames=SUMMARY_FIELDNAMES)
+        writer = csv.DictWriter(
+            output_file, fieldnames=SUMMARY_FIELDNAMES, lineterminator="\n"
+        )
         writer.writeheader()
         for summary in summaries:
             writer.writerow(summary.to_row())

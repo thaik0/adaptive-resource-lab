@@ -22,6 +22,7 @@ from .policies import (
     RandomPolicy,
     RoundRobinPolicy,
     RoutingPolicy,
+    SlidingWindowUCBPolicy,
     UCBPolicy,
 )
 from .simulator import Simulator
@@ -40,6 +41,9 @@ POLICY_FACTORIES: dict[str, PolicyFactory] = {
     "Least Loaded": LeastLoadedPolicy,
     "Epsilon Greedy": lambda: EpsilonGreedyPolicy(epsilon=0.1),
     "UCB": lambda: UCBPolicy(alpha=1.0),
+    "Sliding-Window UCB": lambda: SlidingWindowUCBPolicy(
+        alpha=1.0, window_size=50
+    ),
 }
 POLICY_NAMES = tuple(POLICY_FACTORIES)
 
@@ -265,7 +269,9 @@ def write_trial_metrics_csv(trial_results: Iterable[TrialResult], path: Path) ->
     """Write stable, one-row-per-trial metrics to ``path``."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8") as output_file:
-        writer = csv.DictWriter(output_file, fieldnames=TRIAL_FIELDNAMES)
+        writer = csv.DictWriter(
+            output_file, fieldnames=TRIAL_FIELDNAMES, lineterminator="\n"
+        )
         writer.writeheader()
         for result in trial_results:
             writer.writerow(result.to_row())
@@ -275,7 +281,9 @@ def write_summary_metrics_csv(summaries: Iterable[PolicySummary], path: Path) ->
     """Write stable, one-row-per-policy aggregate metrics to ``path``."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8") as output_file:
-        writer = csv.DictWriter(output_file, fieldnames=SUMMARY_FIELDNAMES)
+        writer = csv.DictWriter(
+            output_file, fieldnames=SUMMARY_FIELDNAMES, lineterminator="\n"
+        )
         writer.writeheader()
         for summary in summaries:
             writer.writerow(summary.to_row())
