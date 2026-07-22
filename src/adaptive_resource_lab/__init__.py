@@ -1,5 +1,32 @@
-"""Shared domain models for the adaptive resource lab."""
+"""Public interface for the adaptive resource-allocation simulator."""
 
-from .models import Request, RequestOutcome, ServerConfig, ServerState
+from .metrics import MetricsCollector, SimulationMetrics
+from .models import Request, RequestOutcome, ServerConfig, ServerState, ServiceTimeChange
+from .policies import (
+    EpsilonGreedyPolicy,
+    LeastLoadedPolicy,
+    RandomPolicy,
+    RoundRobinPolicy,
+    RoutingPolicy,
+    UCBPolicy,
+)
+from .server import Server
+from .simulator import Simulator
 
-__all__ = ["Request", "RequestOutcome", "ServerConfig", "ServerState"]
+__all__ = [
+    "MetricsCollector",
+    "EpsilonGreedyPolicy",
+    "LeastLoadedPolicy",
+    "RandomPolicy",
+    "Request",
+    "RequestOutcome",
+    "RoundRobinPolicy",
+    "RoutingPolicy",
+    "Server",
+    "ServerConfig",
+    "ServerState",
+    "ServiceTimeChange",
+    "SimulationMetrics",
+    "Simulator",
+    "UCBPolicy",
+]

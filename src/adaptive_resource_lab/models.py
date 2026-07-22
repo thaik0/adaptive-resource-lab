@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import isclose
+from math import isclose, isfinite
 
 
 @dataclass
@@ -50,6 +50,28 @@ class ServerConfig:
             raise ValueError("failure_probability must be between zero and one inclusive")
         if self.capacity < 1:
             raise ValueError("capacity must be at least one")
+
+
+@dataclass(frozen=True)
+class ServiceTimeChange:
+    """One deterministic change to a server's hidden service-time mean."""
+
+    time: float
+    server_id: int
+    new_mean_service_time: float
+
+    def __post_init__(self) -> None:
+        if not isfinite(self.time) or self.time < 0:
+            raise ValueError("time must be finite and nonnegative")
+        if self.server_id < 0:
+            raise ValueError("server_id must be nonnegative")
+        if (
+            not isfinite(self.new_mean_service_time)
+            or self.new_mean_service_time <= 0
+        ):
+            raise ValueError(
+                "new_mean_service_time must be finite and greater than zero"
+            )
 
 
 @dataclass
