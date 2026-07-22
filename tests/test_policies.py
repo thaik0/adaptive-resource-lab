@@ -3,6 +3,7 @@ import random
 import pytest
 
 from adaptive_resource_lab import (
+    LeastLoadedPolicy,
     RandomPolicy,
     Request,
     RoundRobinPolicy,
@@ -70,11 +71,99 @@ def test_round_robin_reset_restarts_at_zero() -> None:
     assert policy.select_server(request, servers, random.Random(0)) == 0
 
 
-@pytest.mark.parametrize("policy", [RandomPolicy(), RoundRobinPolicy()])
+@pytest.mark.parametrize(
+    "policy", [RandomPolicy(), RoundRobinPolicy(), LeastLoadedPolicy()]
+)
 def test_policies_reject_empty_server_collections(
-    policy: RandomPolicy | RoundRobinPolicy,
+    policy: RandomPolicy | RoundRobinPolicy | LeastLoadedPolicy,
 ) -> None:
     with pytest.raises(ValueError, match="empty server collection"):
         policy.select_server(
             Request(request_id=0, arrival_time=0.0), [], random.Random(0)
         )
+
+
+def test_least_loaded_policy_selects_an_idle_server_over_a_busy_server() -> None:
+    servers = make_servers(2)
+    servers[0].state.active_requests = 1
+
+    selected = LeastLoadedPolicy().select_server(
+        Request(request_id=0, arrival_time=0.0), servers, random.Random(0)
+    )
+
+    assert selected == 1
+
+
+def test_least_loaded_policy_selects_the_fewest_outstanding_requests() -> None:
+    servers = make_servers(3)
+    servers[0].state.active_requests = 1
+    servers[0].state.queued_requests = 2
+    servers[1].state.active_requests = 1
+    servers[2].state.active_requests = 1
+    servers[2].state.queued_requests = 1
+
+    selected = LeastLoadedPolicy().select_server(
+        Request(request_id=0, arrival_time=0.0), servers, random.Random(0)
+    )
+
+    assert selected == 1
+
+
+def test_least_loaded_policy_counts_active_and_queued_requests_together() -> None:
+    servers = make_servers(2)
+    servers[0].state.active_requests = 1
+    servers[0].state.queued_requests = 1
+    servers[1].state.active_requests = 1
+
+    selected = LeastLoadedPolicy().select_server(
+        Request(request_id=0, arrival_time=0.0), servers, random.Random(0)
+    )
+
+    assert selected == 1
+
+
+def test_least_loaded_policy_breaks_equal_load_ties_by_lowest_index() -> None:
+    servers = make_servers(3)
+    for server in servers:
+        server.state.active_requests = 1
+
+    selected = LeastLoadedPolicy().select_server(
+        Request(request_id=0, arrival_time=0.0), servers, random.Random(0)
+    )
+
+    assert selected == 0
+
+
+def test_least_loaded_policy_is_deterministic_and_does_not_modify_state() -> None:
+    policy = LeastLoadedPolicy()
+    servers = make_servers(2)
+    servers[0].state.active_requests = 1
+    servers[0].state.queued_requests = 2
+    before = [
+        (
+            server.state.active_requests,
+            server.state.queued_requests,
+            server.state.completed_requests,
+            server.state.failed_requests,
+            server.next_available_time,
+        )
+        for server in servers
+    ]
+
+    selections = [
+        policy.select_server(Request(request_id=index, arrival_time=0.0), servers, random.Random(index))
+        for index in range(5)
+    ]
+
+    after = [
+        (
+            server.state.active_requests,
+            server.state.queued_requests,
+            server.state.completed_requests,
+            server.state.failed_requests,
+            server.next_available_time,
+        )
+        for server in servers
+    ]
+    assert selections == [1, 1, 1, 1, 1]
+    assert after == before

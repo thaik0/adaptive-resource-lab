@@ -5,6 +5,7 @@ from __future__ import annotations
 import random
 from collections.abc import Sequence
 
+from .metrics import MetricsCollector
 from .models import Request, RequestOutcome, ServerConfig
 from .policies import RoutingPolicy
 from .server import Server
@@ -35,14 +36,25 @@ class Simulator:
         self.servers = [Server(config) for config in self._server_configs]
         self._rng = random.Random(seed)
 
-    def run(self, requests: Sequence[Request]) -> list[RequestOutcome]:
-        """Route and process requests, ordered stably by arrival time."""
+    def run(
+        self,
+        requests: Sequence[Request],
+        metrics_collector: MetricsCollector | None = None,
+    ) -> list[RequestOutcome]:
+        """Route and process requests, optionally streaming outcomes to metrics.
+
+        Outcomes are still returned in stable arrival-time order. A supplied
+        collector is never reset; callers own its lifecycle and may accumulate
+        metrics across multiple runs.
+        """
         self._validate_servers()
         self._validate_request_ids(requests)
         self._reset_for_run()
 
         outcomes: list[RequestOutcome] = []
         for request in sorted(requests, key=lambda item: item.arrival_time):
+            for server in self.servers:
+                server.refresh_state(request.arrival_time)
             server_index = self.policy.select_server(request, self.servers, self._rng)
             if (
                 not isinstance(server_index, int)
@@ -53,7 +65,10 @@ class Simulator:
                     "routing policy returned invalid server index "
                     f"{server_index}; expected an index from 0 to {len(self.servers) - 1}"
                 )
-            outcomes.append(self.servers[server_index].process(request, self._rng))
+            outcome = self.servers[server_index].process(request, self._rng)
+            if metrics_collector is not None:
+                metrics_collector.record(outcome)
+            outcomes.append(outcome)
 
         return outcomes
 

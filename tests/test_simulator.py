@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import random
+from collections.abc import Sequence
+
 import pytest
 
 from adaptive_resource_lab import (
+    LeastLoadedPolicy,
     RandomPolicy,
     Request,
     RoundRobinPolicy,
@@ -76,11 +80,110 @@ class InvalidIndexPolicy:
         return len(servers)
 
 
+class QueueStateRecordingPolicy:
+    """Record the queue state visible at each routing decision."""
+
+    def __init__(self) -> None:
+        self.observations: list[tuple[tuple[int, int], ...]] = []
+
+    def select_server(
+        self,
+        request: Request,
+        servers: Sequence[Server],
+        rng: random.Random,
+    ) -> int:
+        self.observations.append(
+            tuple(
+                (server.state.active_requests, server.state.queued_requests)
+                for server in servers
+            )
+        )
+        return 0
+
+
+class InitialBurstThenLeastLoadedPolicy:
+    """Send a small initial burst to server zero, then delegate by load."""
+
+    def __init__(self) -> None:
+        self._initial_assignments = 0
+        self._least_loaded = LeastLoadedPolicy()
+
+    def reset(self) -> None:
+        self._initial_assignments = 0
+
+    def select_server(
+        self,
+        request: Request,
+        servers: Sequence[Server],
+        rng: random.Random,
+    ) -> int:
+        if self._initial_assignments < 3:
+            self._initial_assignments += 1
+            return 0
+        return self._least_loaded.select_server(request, servers, rng)
+
+
 def test_invalid_policy_returned_index_is_rejected() -> None:
     simulator = Simulator([make_config(0)], InvalidIndexPolicy(), seed=25)
 
     with pytest.raises(ValueError, match="invalid server index"):
         simulator.run([Request(request_id=1, arrival_time=0.0)])
+
+
+def test_policies_observe_all_server_queues_refreshed_at_each_arrival() -> None:
+    seed = 32
+    first_completion_time = random.Random(seed).expovariate(1.0)
+    policy = QueueStateRecordingPolicy()
+    simulator = Simulator([make_config(0), make_config(1)], policy, seed=seed)
+
+    simulator.run(
+        [
+            Request(request_id=0, arrival_time=0.0),
+            Request(request_id=1, arrival_time=first_completion_time / 2),
+            Request(request_id=2, arrival_time=first_completion_time),
+        ]
+    )
+
+    assert policy.observations == [
+        ((0, 0), (0, 0)),
+        ((1, 0), (0, 0)),
+        ((1, 0), (0, 0)),
+    ]
+
+
+def test_simulator_keeps_queue_states_independent_across_servers() -> None:
+    simulator = Simulator([make_config(0), make_config(1)], RoundRobinPolicy(), seed=33)
+
+    simulator.run(
+        [
+            Request(request_id=0, arrival_time=0.0),
+            Request(request_id=1, arrival_time=0.0),
+            Request(request_id=2, arrival_time=0.0),
+        ]
+    )
+
+    assert (
+        simulator.servers[0].state.active_requests,
+        simulator.servers[0].state.queued_requests,
+    ) == (1, 1)
+    assert (
+        simulator.servers[1].state.active_requests,
+        simulator.servers[1].state.queued_requests,
+    ) == (1, 0)
+
+
+def test_least_loaded_policy_routes_after_a_burst_to_the_less_loaded_server() -> None:
+    simulator = Simulator(
+        [make_config(0), make_config(1)], InitialBurstThenLeastLoadedPolicy(), seed=34
+    )
+
+    outcomes = simulator.run(
+        [Request(request_id=index, arrival_time=0.0) for index in range(4)]
+    )
+
+    assert [outcome.server_id for outcome in outcomes] == [0, 0, 0, 1]
+    assert simulator.servers[0].state.total_requests_in_system == 3
+    assert simulator.servers[1].state.total_requests_in_system == 1
 
 
 def test_identical_seeds_produce_identical_full_outcome_lists() -> None:
@@ -133,6 +236,17 @@ def test_reusing_a_simulator_resets_servers_rng_and_round_robin_policy() -> None
 
     assert second == first
     assert [outcome.server_id for outcome in second] == [0, 1, 0]
+
+
+def test_reusing_a_simulator_clears_queue_state_before_the_next_run() -> None:
+    simulator = Simulator([make_config(0)], RoundRobinPolicy(), seed=35)
+    simulator.run([Request(request_id=0, arrival_time=0.0)])
+
+    assert simulator.servers[0].state.total_requests_in_system == 1
+
+    simulator.run([])
+
+    assert simulator.servers[0].state.total_requests_in_system == 0
 
 
 def test_server_inputs_are_copied_as_configuration_not_mutated() -> None:

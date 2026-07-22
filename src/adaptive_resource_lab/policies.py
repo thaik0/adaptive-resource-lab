@@ -59,3 +59,25 @@ class RoundRobinPolicy:
         selected_index = self._next_index % len(servers)
         self._next_index = (selected_index + 1) % len(servers)
         return selected_index
+
+
+class LeastLoadedPolicy:
+    """Route to the server with the fewest currently outstanding requests.
+
+    Load is ``ServerState.total_requests_in_system``: active and queued
+    requests together. Equal loads select the lowest server index.
+    """
+
+    def select_server(
+        self,
+        request: Request,
+        servers: Sequence[Server],
+        rng: random.Random,
+    ) -> int:
+        """Return the lowest-indexed server with the smallest visible load."""
+        if not servers:
+            raise ValueError("cannot select a server from an empty server collection")
+        return min(
+            range(len(servers)),
+            key=lambda index: servers[index].state.total_requests_in_system,
+        )

@@ -1,11 +1,14 @@
 """Public interface for the adaptive resource-allocation simulator."""
 
+from .metrics import MetricsCollector, SimulationMetrics
 from .models import Request, RequestOutcome, ServerConfig, ServerState
-from .policies import RandomPolicy, RoundRobinPolicy, RoutingPolicy
+from .policies import LeastLoadedPolicy, RandomPolicy, RoundRobinPolicy, RoutingPolicy
 from .server import Server
 from .simulator import Simulator
 
 __all__ = [
+    "MetricsCollector",
+    "LeastLoadedPolicy",
     "RandomPolicy",
     "Request",
     "RequestOutcome",
@@ -14,5 +17,6 @@ __all__ = [
     "Server",
     "ServerConfig",
     "ServerState",
+    "SimulationMetrics",
     "Simulator",
 ]
