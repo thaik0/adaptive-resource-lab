@@ -1,4 +1,3 @@
-# adaptive-resource-lab
 # Adaptive Resource Lab
 
 This package contains a small, deterministic simulator for routing requests to
