@@ -5,7 +5,8 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "adaptive-resource-lab"
 version = "0.1.0"
-description = "Domain models for an adaptive compute-resource simulator."
+description = "Deterministic simulator for queue-aware adaptive resource routing."
+readme = "README.md"
 requires-python = ">=3.11"
 dependencies = ["matplotlib>=3.8"]
 

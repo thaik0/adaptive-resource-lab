@@ -48,6 +48,11 @@ class Simulator:
     ) -> list[RequestOutcome]:
         """Route and process requests, optionally streaming outcomes to metrics.
 
+        For each arrival, the simulator first delivers completion feedback due
+        by that time, applies due hidden environment changes, and refreshes
+        policy-visible queue state. It then asks the policy for an assignment.
+        Feedback for that new assignment is withheld until completion.
+
         Outcomes are still returned in stable arrival-time order. A supplied
         collector is never reset; callers own its lifecycle and may accumulate
         metrics across multiple runs.

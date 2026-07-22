@@ -5,14 +5,20 @@ from __future__ import annotations
 from collections import deque
 from math import isfinite, log, sqrt
 import random
-from typing import Protocol, Sequence
+from collections.abc import Sequence
+from typing import Protocol
 
 from .models import Request, RequestOutcome
 from .server import Server
 
 
 class RoutingPolicy(Protocol):
-    """Select the index of a server to receive a request."""
+    """Choose a server from visible state and learn only from completions.
+
+    Policies receive a request and the current ``ServerState`` values when
+    assigning. They do not receive a server's hidden service-time mean, and
+    ``observe`` is called only after the assigned request completes.
+    """
 
     def select_server(
         self,

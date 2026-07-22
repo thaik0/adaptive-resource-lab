@@ -10,7 +10,11 @@ from .models import Request, RequestOutcome, ServerConfig, ServerState
 
 
 class Server:
-    """A capacity-one server that tracks availability and outstanding work."""
+    """A capacity-one FIFO server with hidden sampling state and visible load.
+
+    Policies inspect ``state`` but do not receive the server's current
+    service-time mean. ``next_available_time`` serializes assigned work.
+    """
 
     def __init__(self, config: ServerConfig) -> None:
         if config.capacity != 1:
@@ -64,7 +68,8 @@ class Server:
 
         The request joins this server's first-come, first-served queue. Its
         completion time remains outstanding until a later state refresh reaches
-        that time.
+        that time. The currently active hidden mean is used only for this new
+        assignment; a later service-time change cannot alter this outcome.
         """
         self.refresh_state(request.arrival_time)
         start_time = max(request.arrival_time, self.next_available_time)

@@ -17,8 +17,8 @@ from statistics import mean, stdev
 from .baseline import (
     DEFAULT_REQUEST_COUNT,
     DEFAULT_TRIAL_SEEDS,
-    POLICY_FACTORIES,
     POLICY_NAMES,
+    build_policy,
     build_requests,
     build_server_configs,
 )
@@ -166,12 +166,8 @@ def run_trial(
     trial: int = 0,
     requests: Sequence[Request] | None = None,
 ) -> TrialResult:
-    """Run one fresh canonical nonstationary trial."""
-    try:
-        policy = POLICY_FACTORIES[policy_name]()
-    except KeyError as error:
-        valid_names = ", ".join(POLICY_NAMES)
-        raise ValueError(f"unknown policy {policy_name!r}; expected one of {valid_names}") from error
+    """Run one independently seeded trial through the hidden regime change."""
+    policy = build_policy(policy_name)
 
     workload = build_requests() if requests is None else list(requests)
     collector = MetricsCollector()
