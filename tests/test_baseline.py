@@ -119,8 +119,9 @@ def test_trial_seed_determinism_and_human_readable_policy_names() -> None:
         "Least Loaded",
         "Epsilon Greedy",
         "UCB",
+        "Sliding-Window UCB",
     )
-    assert len(POLICY_NAMES) * 20 == 100
+    assert len(POLICY_NAMES) * 20 == 120
 
 
 def test_aggregation_uses_means_sample_standard_deviations_and_server_usage() -> None:

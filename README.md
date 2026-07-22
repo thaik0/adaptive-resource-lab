@@ -35,15 +35,15 @@ outcomes = simulator.run([Request(request_id=0, arrival_time=0.0)])
 ```
 
 The current scope deliberately excludes event queues, multi-capacity servers,
-sliding-window learning, Thompson sampling, and time-based pricing.
+Thompson sampling, and time-based pricing.
 
 ## Baseline routing experiment
 
 The first reproducible experiment asks: **How do simple routing policies
 compare when servers differ in speed, cost, and failure probability?** It
 compares `RandomPolicy`, `RoundRobinPolicy`, `LeastLoadedPolicy`,
-`EpsilonGreedyPolicy`, and `UCBPolicy` over 20 independent trials, using seeds
-`0` through `19`.
+`EpsilonGreedyPolicy`, `UCBPolicy`, and `SlidingWindowUCBPolicy` over 20
+independent trials, using seeds `0` through `19`.
 
 The epsilon-greedy policy uses ε = 0.1 and learns only each server's observed
 mean service time after requests complete. It deliberately ignores queue
@@ -67,6 +67,15 @@ repeatedly choosing Server 0 during an initial burst. UCB remains intentionally
 queue-blind: it does not use queue length or latency. It may therefore still
 overload a fast server, even though its exploration behavior differs from
 epsilon-greedy.
+
+`SlidingWindowUCBPolicy(alpha=1.0, window_size=50)` uses the same UCB score,
+but estimates each server only from one global window of the 50 most recent
+completed outcomes. The window is ordered by completion-feedback delivery, not
+assignment, and each new observation evicts the globally oldest one. A smaller
+window forgets outdated behavior sooner, but produces noisier estimates. Like
+standard UCB, it is intentionally queue-blind and can overload the resource it
+currently believes is fastest. The stationary baseline therefore tests the
+cost of forgetting old observations.
 
 The canonical scenario has three capacity-one servers:
 
@@ -109,7 +118,7 @@ universally best.
 ## Nonstationary service-time experiment
 
 The separate nonstationary experiment uses the same three initial server
-configurations, arrivals, five policies, and 20 trial seeds as the baseline.
+configurations, arrivals, six policies, and 20 trial seeds as the baseline.
 It changes only hidden simulated service-time means at time `100.0`, just
 before routing the request that arrives at that time:
 
@@ -121,10 +130,12 @@ before routing the request that arrives at that time:
 
 The comparison includes `RandomPolicy`, `RoundRobinPolicy`,
 `LeastLoadedPolicy`, `EpsilonGreedyPolicy(epsilon=0.1)`, and
-`UCBPolicy(alpha=1.0)`. Policies are not told when the environment changes;
-they can learn about it only from completed request outcomes. In particular,
-the historical-average ε-greedy and UCB policies may adapt slowly because they
-do not forget their earlier observations. Costs and failure probabilities stay
+`UCBPolicy(alpha=1.0)`, plus `SlidingWindowUCBPolicy(alpha=1.0,
+window_size=50)`. Policies are not told when the environment changes; they can
+learn about it only from completed request outcomes. In particular, the
+historical-average ε-greedy and UCB policies may adapt slowly because they do
+not forget their earlier observations. The sliding-window policy tests whether
+forgetting lets UCB adapt more quickly. Costs and failure probabilities stay
 fixed so the experiment isolates the effect of changing latency.
 
 Run it from the repository root:

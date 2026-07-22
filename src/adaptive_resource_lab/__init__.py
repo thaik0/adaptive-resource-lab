@@ -8,6 +8,7 @@ from .policies import (
     RandomPolicy,
     RoundRobinPolicy,
     RoutingPolicy,
+    SlidingWindowUCBPolicy,
     UCBPolicy,
 )
 from .server import Server
@@ -26,6 +27,7 @@ __all__ = [
     "ServerConfig",
     "ServerState",
     "ServiceTimeChange",
+    "SlidingWindowUCBPolicy",
     "SimulationMetrics",
     "Simulator",
     "UCBPolicy",
