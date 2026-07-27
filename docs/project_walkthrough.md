@@ -15,7 +15,8 @@ regime change, and when server quality depends on workload type.
 
 - `Request` holds information present at arrival: an ID, arrival time, optional
   size, priority, and Service Level Agreement (SLA) fields, plus an observable
-  `WorkloadClass`. The current policies do not use priority, SLA, or class.
+  `WorkloadClass`. Policies do not use priority or SLA; Contextual Queue-Aware
+  UCB uses the class while the original policies ignore it.
 - `ServerConfig` is immutable server configuration: ID, mean service time,
   cost per request, failure probability, capacity, and optionally an immutable
   three-class workload service profile. The simulator currently accepts
@@ -86,6 +87,7 @@ service-time mean.
 | Epsilon Greedy | Learns mean service time; explores uniformly with `epsilon=0.1`, otherwise chooses the smallest mean. | Simple exploitation with continued exploration. | Queue-blind and based on full history. |
 | UCB | Maximizes an optimistic service-time score using an uncertainty bonus. | Deliberately explores less-observed servers. | Queue-blind and slow to forget old observations. |
 | Queue-Aware UCB | Minimizes a queue-adjusted optimistic service-time estimate. | Uses both learned speed and current congestion. | A capacity-one FIFO heuristic that still uses full-history estimates. |
+| Contextual Queue-Aware UCB | Minimizes a queue-adjusted estimate for the current workload class. | Learns specialization and sees congestion. | Approximates every outstanding job as if it matched the current class. |
 | Sliding-Window UCB | Uses UCB over the most recent 50 completed outcomes globally. | Can forget stale observations. | Noisier estimates and still queue-blind. |
 
 Learning policies optimize service time rather than total latency. Service time
@@ -151,6 +153,52 @@ UCB algorithm. It assumes capacity-one FIFO servers and roughly comparable
 request sizes; it does not model the actual service time of work already in a
 queue and can still adapt slowly after a hidden regime change.
 
+### Contextual Queue-Aware UCB
+
+The heterogeneous environment shows why one global average can hide a useful
+pattern:
+
+```text
+Server 0:
+good for SMALL
+bad for LARGE
+```
+
+A global `mean_service_time[server_id]` merges those different jobs.
+Contextual Queue-Aware UCB instead keeps small categorical beliefs:
+
+```text
+S0-small    S0-medium    S0-large
+S1-small    S1-medium    S1-large
+S2-small    S2-medium    S2-large
+```
+
+This is a simple contextual bandit because the scheduler uses observable
+information about the current request to choose which learned server estimate
+is relevant. It is not a feature-vector model or regression problem. When a
+request is assigned, the policy saves its workload class by request ID; when
+the delayed completion arrives, it updates the matching `(server_id,
+workload_class)` running mean.
+
+For the current class only, the policy calculates:
+
+```text
+UCB bonus = alpha × sqrt(2 × log(total class observations) / pair observations)
+optimistic contextual service time = max(contextual mean - UCB bonus, 1e-9)
+predicted latency = (outstanding requests + 1) × optimistic contextual service time
+```
+
+It selects the lowest predicted latency, breaking ties by server-list order.
+This preserves visible queue awareness: a LARGE request may use an idle Server
+1 instead of an overloaded LARGE-specialist Server 2.
+
+The last formula is intentionally an approximation. A real FIFO queue can
+contain a mixture of SMALL, MEDIUM, and LARGE jobs, but the calculation treats
+all outstanding jobs as if their service behavior matched the request now
+being routed. This milestone isolates the value of categorical contextual
+learning; future work could track queue composition without changing the
+policy's observable-information boundary.
+
 ## Delayed feedback
 
 A policy cannot learn a request's service time when it assigns that request:
@@ -209,23 +257,23 @@ only controls service-time and failure draws. Requests use `size=1.0`, so class
 is the primary workload-size abstraction in this scenario while `size` remains
 backward compatible and continues to scale whichever service-time mean applies.
 
-This reveals a representation limit in the current learning policies. They
+This reveals a representation limit in the original learning policies. They
 receive `request.workload_class` but intentionally retain a single estimate:
 
 ```text
 mean_service_time[server]
 ```
 
-That cannot express that Server 0 is good for SMALL but bad for LARGE. A future
-contextual policy might instead learn:
+That cannot express that Server 0 is good for SMALL but bad for LARGE.
+Contextual Queue-Aware UCB is included in this experiment and instead learns:
 
 ```text
 mean_service_time[(server, workload_class)]
 ```
 
-No such policy is included here. Class-specific latency and routing counts are
-calculated from each outcome's `request_id` and the original request lookup,
-not inferred from service time or the selected server.
+Class-specific latency and routing counts are calculated from each outcome's
+`request_id` and the original request lookup, not inferred from service time
+or the selected server.
 
 The existing scalar `ServiceTimeChange` is intentionally rejected for a server
 with a workload profile: changing just one mean would not say which of the
@@ -286,8 +334,10 @@ reaches `26.875` post-change mean latency, but remains above Least Loaded
 - Servers have capacity one and a FIFO queue.
 - Learning objectives are queue-blind service-time objectives, not total
   latency or cost/reliability tradeoffs.
-- Current learning policies are non-contextual: they do not maintain distinct
+- Most learning policies are non-contextual: they do not maintain distinct
   estimates for the observable workload classes.
+- Contextual Queue-Aware UCB treats mixed-class FIFO queues as though their
+  outstanding jobs match the current request's class.
 - Service times and failures use synthetic distributions.
 - This is a simulator, not a cloud deployment; it has no real APIs, database,
   resource manager, or production telemetry.

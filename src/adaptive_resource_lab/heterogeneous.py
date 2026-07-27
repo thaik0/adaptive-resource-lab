@@ -1,9 +1,10 @@
 """Reproducible heterogeneous-workload experiment.
 
 This scenario is intentionally narrow: three observable request classes and
-three servers with distinct hidden service-time profiles.  The existing
-policies are reused without modification, so learning policies still maintain
-one global service-time estimate per server rather than per workload class.
+three servers with distinct hidden service-time profiles. Existing policies
+retain their global service-time estimate per server; Contextual Queue-Aware
+UCB adds the deliberately small comparison that learns one estimate per
+``(server_id, workload_class)`` pair.
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ from .models import (
     WorkloadClass,
     WorkloadServiceProfile,
 )
+from .policies import ContextualQueueAwareUCBPolicy, RoutingPolicy
 from .simulator import Simulator
 
 DEFAULT_OUTPUT_DIR = Path("results/heterogeneous")
@@ -41,6 +43,16 @@ WORKLOAD_CLASSES = (
     WorkloadClass.MEDIUM,
     WorkloadClass.LARGE,
 )
+CONTEXTUAL_QUEUE_AWARE_UCB_NAME = "Contextual Queue-Aware UCB"
+HETEROGENEOUS_POLICY_NAMES = (*POLICY_NAMES, CONTEXTUAL_QUEUE_AWARE_UCB_NAME)
+
+
+def build_heterogeneous_policy(policy_name: str) -> RoutingPolicy:
+    """Build one existing policy or the contextual policy for this scenario."""
+    if policy_name == CONTEXTUAL_QUEUE_AWARE_UCB_NAME:
+        return ContextualQueueAwareUCBPolicy(alpha=1.0)
+    return build_policy(policy_name)
+
 
 TRIAL_FIELDNAMES = (
     "policy",
@@ -275,7 +287,7 @@ def run_trial(
 
     collector = MetricsCollector()
     outcomes = Simulator(
-        build_server_configs(), policy=build_policy(policy_name), seed=seed
+        build_server_configs(), policy=build_heterogeneous_policy(policy_name), seed=seed
     ).run(workload, metrics_collector=collector)
     overall = collector.summary()
     class_metrics = _summarize_workload_classes(outcomes, requests_by_id)
@@ -338,7 +350,7 @@ def run_trial(
 
 def run_trials(
     *,
-    policy_names: Sequence[str] = POLICY_NAMES,
+    policy_names: Sequence[str] = HETEROGENEOUS_POLICY_NAMES,
     seeds: Sequence[int] = DEFAULT_TRIAL_SEEDS,
     requests: Sequence[Request] | None = None,
 ) -> list[TrialResult]:
@@ -447,7 +459,7 @@ def run_experiment(
     *,
     request_count: int = DEFAULT_REQUEST_COUNT,
     seeds: Sequence[int] = DEFAULT_TRIAL_SEEDS,
-    policy_names: Sequence[str] = POLICY_NAMES,
+    policy_names: Sequence[str] = HETEROGENEOUS_POLICY_NAMES,
     workload_seed: int = DEFAULT_WORKLOAD_SEED,
 ) -> ExperimentResult:
     """Run the canonical heterogeneous experiment and write its artifacts."""

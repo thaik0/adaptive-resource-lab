@@ -11,6 +11,7 @@ from .models import (
     WorkloadServiceProfile,
 )
 from .policies import (
+    ContextualQueueAwareUCBPolicy,
     EpsilonGreedyPolicy,
     LeastLoadedPolicy,
     QueueAwareUCBPolicy,
@@ -42,5 +43,6 @@ __all__ = [
     "EpsilonGreedyPolicy",
     "UCBPolicy",
     "QueueAwareUCBPolicy",
+    "ContextualQueueAwareUCBPolicy",
     "SlidingWindowUCBPolicy",
 ]

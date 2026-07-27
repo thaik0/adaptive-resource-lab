@@ -4,9 +4,10 @@ from collections import Counter
 
 import pytest
 
-from adaptive_resource_lab.baseline import POLICY_NAMES
 from adaptive_resource_lab.heterogeneous import (
+    CONTEXTUAL_QUEUE_AWARE_UCB_NAME,
     DEFAULT_WORKLOAD_SEED,
+    HETEROGENEOUS_POLICY_NAMES,
     SUMMARY_FIELDNAMES,
     TRIAL_FIELDNAMES,
     aggregate_trial_results,
@@ -73,9 +74,11 @@ def test_reduced_trials_include_every_policy_and_complete_class_metrics() -> Non
     classes_before_trials = [request.workload_class for request in workload]
     trials = run_trials(seeds=(0, 1), requests=workload)
 
-    assert len(trials) == len(POLICY_NAMES) * 2
+    assert len(trials) == len(HETEROGENEOUS_POLICY_NAMES) * 2
     assert {(result.policy, result.seed) for result in trials} == {
-        (policy_name, seed) for policy_name in POLICY_NAMES for seed in (0, 1)
+        (policy_name, seed)
+        for policy_name in HETEROGENEOUS_POLICY_NAMES
+        for seed in (0, 1)
     }
     assert [request.workload_class for request in workload] == classes_before_trials
     for result in trials:
@@ -99,7 +102,7 @@ def test_reduced_trials_include_every_policy_and_complete_class_metrics() -> Non
         )
 
     summaries = aggregate_trial_results(trials)
-    assert [summary.policy for summary in summaries] == list(POLICY_NAMES)
+    assert [summary.policy for summary in summaries] == list(HETEROGENEOUS_POLICY_NAMES)
     assert all(
         f"{workload_name}_mean_latency" in summary.metrics
         for summary in summaries
@@ -125,7 +128,7 @@ def test_heterogeneous_experiment_writes_deterministic_csvs_and_required_plots(
     first = run_experiment(first_output_dir, request_count=12, seeds=(0, 1))
     second = run_experiment(second_output_dir, request_count=12, seeds=(0, 1))
 
-    assert len(first.trials) == len(POLICY_NAMES) * 2
+    assert len(first.trials) == len(HETEROGENEOUS_POLICY_NAMES) * 2
     assert first == second
     assert (first_output_dir / "trial_metrics.csv").read_text() == (
         second_output_dir / "trial_metrics.csv"
@@ -147,6 +150,11 @@ def test_heterogeneous_experiment_writes_deterministic_csvs_and_required_plots(
         output_path = first_output_dir / filename
         assert output_path.is_file()
         assert output_path.stat().st_size > 0
+
+
+def test_heterogeneous_policy_set_adds_contextual_queue_aware_ucb_only_here() -> None:
+    assert HETEROGENEOUS_POLICY_NAMES[-1] == CONTEXTUAL_QUEUE_AWARE_UCB_NAME
+    assert HETEROGENEOUS_POLICY_NAMES.count(CONTEXTUAL_QUEUE_AWARE_UCB_NAME) == 1
 
 
 @pytest.mark.parametrize("request_count", (0, 2, 4, 601))

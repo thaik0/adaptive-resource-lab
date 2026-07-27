@@ -4,9 +4,10 @@ Deterministic Python simulator for comparing queue-aware and online-learning
 policies that route requests to capacity-one servers.
 
 The included heavy-load experiments show why service-time learning alone can
-overload a fast server's queue. Queue-Aware UCB tests a simple alternative:
-combine completed service-time feedback, UCB uncertainty, and the queue state
-visible at assignment time. See the [project walkthrough](docs/project_walkthrough.md)
+overload a fast server's queue. Queue-Aware UCB combines completed
+service-time feedback, UCB uncertainty, and the queue state visible at
+assignment time. Contextual Queue-Aware UCB additionally learns which server
+is fast for each observable workload class. See the [project walkthrough](docs/project_walkthrough.md)
 for the model, policies, and interpretation of the results.
 
 ## Features
@@ -15,7 +16,7 @@ for the model, policies, and interpretation of the results.
 - Exponentially sampled service times, per-request cost, and failures
 - Deterministic request ordering, delayed policy feedback, and seeded trials
 - Random, Round Robin, Least Loaded, epsilon-greedy, UCB, Queue-Aware UCB,
-  and Sliding-Window UCB policies
+  Contextual Queue-Aware UCB, and Sliding-Window UCB policies
 - Stationary, hidden regime-change, and heterogeneous-workload experiments
 - Streaming metrics, stable CSV schemas, and reproducible plots
 
@@ -50,6 +51,7 @@ fixed order, while policies see queue state but not hidden service-time means.
 | Epsilon Greedy | Learn mean service time; explore with epsilon = 0.1. | Can overload the fastest-looking server. |
 | UCB | Balance low mean service time against uncertainty. | Queue-blind and slow to forget history. |
 | Queue-Aware UCB | Minimize queue-adjusted optimistic service-time latency. | Uses speed and congestion; heuristic assumes capacity-one FIFO queues. |
+| Contextual Queue-Aware UCB | Minimize a queue-adjusted optimistic estimate for the request's workload class. | Learns specialization but approximates mixed-class queues. |
 | Sliding-Window UCB | UCB over the last 50 completed outcomes. | Adapts sooner, but with noisier estimates. |
 
 Queue-Aware UCB learns only completed `service_time` values, like UCB. At a
@@ -64,6 +66,43 @@ This is a project-specific queue-aware heuristic rather than a canonical
 textbook UCB algorithm. It assumes capacity-one FIFO servers and requests of
 roughly comparable size. Least Loaded sees congestion without learning speed;
 standard UCB learns speed without seeing congestion; Queue-Aware UCB uses both.
+
+### Contextual Queue-Aware UCB
+
+The contextual policy keeps the progression deliberately simple:
+
+```text
+UCB
+→ learns server quality
+
+Queue-Aware UCB
+→ learns server quality + observes congestion
+
+Contextual Queue-Aware UCB
+→ learns server quality by workload class + observes congestion
+```
+
+Instead of one estimate per server, it learns:
+
+```python
+mean_service_time[(server_id, workload_class)]
+```
+
+For the current request class, it calculates the UCB uncertainty bonus from
+completed observations of that class only, subtracts it from the contextual
+mean (clamped at `1e-9`), and minimizes:
+
+```text
+(outstanding requests + 1)
+×
+optimistic contextual service-time estimate
+```
+
+This remains a project-specific heuristic, not a claim of theoretical
+optimality. A FIFO queue can contain SMALL, MEDIUM, and LARGE jobs, but this
+formula treats the outstanding jobs as though they have service behavior like
+the current request. Tracking full queue composition is intentionally left for
+a future milestone.
 
 ## Heterogeneous workloads
 
@@ -88,13 +127,13 @@ repeated in class order, to avoid accidental alignment with Round Robin. The
 same resulting request sequence is used by every policy and every simulator
 trial.
 
-The existing policies receive `request.workload_class` but intentionally ignore
-it. In particular, their learning policies still store one service-time
-estimate per server, not a separate estimate per `(server, workload_class)`.
-The experiment therefore measures the limitation of global learning estimates
-when quality depends on workload type; it does not implement contextual
-learning. `Request.size` remains available for compatibility and scales the
-selected mean as it did in earlier experiments.
+The original policies receive `request.workload_class` but intentionally
+ignore it. Their learning policies still store one service-time estimate per
+server, not a separate estimate per `(server, workload_class)`. The
+heterogeneous experiment adds Contextual Queue-Aware UCB specifically to
+compare that global-learning limitation against categorical contextual
+learning under the same queue pressure. `Request.size` remains available for
+compatibility and scales the selected mean as it did in earlier experiments.
 
 ## Experiments and selected results
 
@@ -179,6 +218,7 @@ docs/project_walkthrough.md Detailed model and results guide
 The model intentionally has simplified requests, capacity-one FIFO servers,
 synthetic service-time distributions, and queue-blind learning objectives. It
 is not a cloud deployment and does not claim that one policy is universally
-best. A next research step could evaluate contextual estimates by workload
-class, or an objective that balances queue delay, service time, cost, and
-reliability.
+best. Contextual Queue-Aware UCB also approximates mixed-class FIFO queues by
+using the current request's contextual estimate for all outstanding work. A
+next research step could model queue composition, or balance queue delay,
+service time, cost, and reliability.
