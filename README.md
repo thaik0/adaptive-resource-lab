@@ -41,45 +41,26 @@ trials make the comparisons reproducible.
 | Least Loaded | Choose the fewest active plus queued requests. | Responds to congestion but ignores speed, cost, and reliability. |
 | Epsilon Greedy | Learn mean service time; explore with epsilon = 0.1. | Can overload the fastest-looking server. |
 | UCB | Balance low mean service time against uncertainty. | Queue-blind and slow to forget history. |
+| Queue-Aware UCB | Estimate service time while accounting for visible outstanding work. | Uses a capacity-one FIFO heuristic. |
 | Sliding-Window UCB | Use UCB over the last 50 completed outcomes. | Adapts sooner, but with noisier estimates. |
+| Contextual Queue-Aware UCB | Estimate queue-adjusted service time by workload class. | Used only for the heterogeneous workload experiment. |
 
 ## Experiments
 
-The experiments build on the same idea: first compare policies when server
-performance is fixed, then see what happens when the environment changes.
-Both use 500 deterministic arrivals across 20 trial seeds (`0` through `19`),
-with stochastic service and failure draws controlled by each seed.
+The canonical experiments use deterministic arrivals and 20 trial seeds
+(`0` through `19`), with stochastic service and failure draws controlled by
+each seed.
 
-### Stationary
+- **Baseline:** three homogeneous servers with fixed mean service times of
+  0.8, 1.2, and 1.8.
+- **Regime change:** the same three servers, with Server 0 slowing and Server
+  1 speeding up at time 100.0 without notifying policies.
+- **Heterogeneous:** balanced, shuffled SMALL / MEDIUM / LARGE requests with
+  class-specific specialist server profiles.
 
-The three servers have fixed mean service times of 0.8, 1.2, and 1.8. This
-shows the difference between learning which server is intrinsically fast and
-keeping work spread out enough to avoid queueing delays.
-
-### Hidden regime change
-
-At time 100.0, Server 0 slows from 0.8 to 1.8 while Server 1 speeds up from
-1.2 to 0.7. Policies are not told about the change; they can only react to
-later completed requests. This tests whether a policy can move away from an
-old estimate when conditions shift.
-
-## Selected results
-
-These results describe this heavy-load workload, not a universal ranking.
-
-| Scenario | Policy | Mean latency | What it shows |
-| --- | --- | ---: | --- |
-| Stationary | Least Loaded | 3.431 | Reacting to queue load keeps delay low. |
-| Stationary | UCB | 67.858 | Learning service speed alone can create long queues. |
-| Post-change | Least Loaded | 5.171 | Queue awareness stays effective after the change. |
-| Post-change | Sliding-Window UCB | 26.875 | Forgetting old observations helps, but it still ignores queues. |
-
-In the stationary run, UCB correctly learned that Server 0 was fastest, but
-because it ignored congestion, it sent too much traffic there and built a
-large queue. Its mean queue delay was 66.980, compared with 2.300 for Least
-Loaded. In the regime-change run, Sliding-Window UCB improved on the
-full-history learning policies after Server 0 slowed down, but it still stayed
-above Least Loaded for this workload.
+The generated CSVs contain one row per policy/trial plus per-policy means and
+sample standard deviations. Trial-level p95 values are averaged; they are not
+pooled into one percentile.
 
 ## Install and run
 
@@ -90,7 +71,33 @@ python3 -m pip install -e ".[dev]"
 pytest -q
 python3 experiments/run_baseline.py
 python3 experiments/run_regime_change.py
+python3 experiments/run_heterogeneous.py
 ```
+
+### Config-driven runs
+
+Canonical experiment scripts remain convenient entry points. JSON configs make
+it easy to run a selected policy and seed set without editing Python source:
+
+```bash
+arl run configs/heterogeneous.json
+# or
+python -m adaptive_resource_lab run configs/heterogeneous.json
+```
+
+For example:
+
+```json
+{
+  "experiment": "heterogeneous",
+  "policies": ["least_loaded", "queue_aware_ucb", "contextual_queue_aware_ucb"],
+  "seeds": [0, 1, 2],
+  "output_dir": "results/config_runs/heterogeneous_demo"
+}
+```
+
+Configs select a canonical experiment, policy subset, seed set, and output
+directory. They do not redefine servers, workloads, or simulator behavior.
 
 The public package supports direct use as well:
 
@@ -115,14 +122,15 @@ outcomes = simulator.run([Request(request_id=0, arrival_time=0.0)])
 ## Tests
 
 The test suite covers domain validation, queues, delayed feedback, policy
-reset and learning behavior, metrics, regime-change timing, deterministic
-experiments, CSV schemas, and plots.
+reset and learning behavior, metrics, canonical experiments, CSV schemas,
+plots, config validation, and deterministic config-driven runs.
 
 ## Project structure
 
 ```text
-src/adaptive_resource_lab/  Simulator, policies, metrics, and experiments
-experiments/                Small runnable entry points
+src/adaptive_resource_lab/  Simulator, policies, metrics, experiments, and CLI
+configs/                    Example JSON run configurations
+experiments/                Canonical runnable entry points
 tests/                      Behavioral and deterministic regression tests
 results/                    Generated plots and CSV artifacts
 docs/project_walkthrough.md Detailed model and results guide
@@ -132,13 +140,12 @@ docs/project_walkthrough.md Detailed model and results guide
 
 The model uses capacity-one FIFO servers, synthetic service-time distributions,
 and simplified learning objectives. It is a local simulator, not a cloud
-scheduler, and the current learning policies optimize service time rather than
-total latency, cost, or reliability together.
+scheduler. The contextual policy also approximates mixed-class FIFO queues by
+using the current request class for outstanding work.
 
-Useful next steps would be a config-driven experiment runner, better support
-for capacity greater than one, queue models that account for mixed workloads,
-and profiling before considering a faster implementation. The project could
-also explore more realistic resource data or deployment later.
+Before adding parallel trial execution, the runner should define how failures
+are collected and reported deterministically, while preserving a stable output
+ordering independent of worker completion order.
 
 ## Deeper walkthrough
 

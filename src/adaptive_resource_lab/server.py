@@ -37,6 +37,10 @@ class Server:
 
     def apply_service_time_change(self, new_mean_service_time: float) -> None:
         """Update the hidden mean used to sample future request service times."""
+        if self.config.workload_service_profile is not None:
+            raise ValueError(
+                "service-time changes cannot be applied to workload-profile servers"
+            )
         if not isfinite(new_mean_service_time) or new_mean_service_time <= 0:
             raise ValueError(
                 "new_mean_service_time must be finite and greater than zero"
@@ -74,7 +78,15 @@ class Server:
         self.refresh_state(request.arrival_time)
         start_time = max(request.arrival_time, self.next_available_time)
         queue_delay = start_time - request.arrival_time
-        mean_service_time = self._current_mean_service_time * request.size
+        if self.config.workload_service_profile is None:
+            # Keep this branch identical to pre-profile sampling so existing
+            # workloads retain their seeded behavior exactly.
+            mean_service_time = self._current_mean_service_time * request.size
+        else:
+            mean_service_time = (
+                self.config.workload_service_profile.mean_for(request.workload_class)
+                * request.size
+            )
         service_time = rng.expovariate(1.0 / mean_service_time)
         succeeded = rng.random() >= self.config.failure_probability
         completion_time = start_time + service_time

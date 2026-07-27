@@ -2,7 +2,13 @@ import random
 
 import pytest
 
-from adaptive_resource_lab import Request, Server, ServerConfig
+from adaptive_resource_lab import (
+    Request,
+    Server,
+    ServerConfig,
+    WorkloadClass,
+    WorkloadServiceProfile,
+)
 
 
 def make_server(*, failure_probability: float = 0.0) -> Server:
@@ -94,6 +100,81 @@ def test_request_size_scales_the_service_time_mean() -> None:
     )
 
     assert large_outcome.service_time == pytest.approx(small_outcome.service_time * 2)
+
+
+def test_profile_free_server_uses_its_existing_service_time_mean() -> None:
+    server = make_server()
+    rng = RateRecordingRng([1.0])
+
+    server.process(Request(request_id=0, arrival_time=0.0), rng)  # type: ignore[arg-type]
+
+    assert rng.rates == [0.5]
+
+
+def test_workload_profile_selects_the_hidden_mean_for_each_request_class() -> None:
+    profile = WorkloadServiceProfile(small=0.5, medium=1.0, large=2.0)
+    server = Server(
+        ServerConfig(
+            server_id=4,
+            mean_service_time=9.0,
+            cost_per_request=1.25,
+            failure_probability=0.0,
+            workload_service_profile=profile,
+        )
+    )
+    rng = RateRecordingRng([1.0, 1.0, 1.0])
+
+    for request_id, workload_class in enumerate(WorkloadClass):
+        server.process(
+            Request(
+                request_id=request_id,
+                arrival_time=float(request_id),
+                workload_class=workload_class,
+            ),
+            rng,  # type: ignore[arg-type]
+        )
+
+    assert rng.rates == [2.0, 1.0, 0.5]
+    assert not hasattr(server.state, "workload_service_profile")
+
+
+def test_workload_profile_still_respects_request_size_and_survives_reset() -> None:
+    profile = WorkloadServiceProfile(small=0.5, medium=1.0, large=2.0)
+    server = Server(
+        ServerConfig(
+            server_id=4,
+            mean_service_time=9.0,
+            cost_per_request=1.25,
+            failure_probability=0.0,
+            workload_service_profile=profile,
+        )
+    )
+    first_rng = RateRecordingRng([1.0])
+    first = server.process(
+        Request(
+            request_id=0,
+            arrival_time=0.0,
+            size=2.0,
+            workload_class=WorkloadClass.SMALL,
+        ),
+        first_rng,  # type: ignore[arg-type]
+    )
+    server.reset()
+    second_rng = RateRecordingRng([1.0])
+    second = server.process(
+        Request(
+            request_id=0,
+            arrival_time=0.0,
+            size=2.0,
+            workload_class=WorkloadClass.SMALL,
+        ),
+        second_rng,  # type: ignore[arg-type]
+    )
+
+    assert first_rng.rates == [1.0]
+    assert second_rng.rates == [1.0]
+    assert first == second
+    assert server.config.workload_service_profile is profile
 
 
 def test_success_and_failure_update_their_respective_counters() -> None:
