@@ -1,12 +1,12 @@
 # Adaptive Resource Lab walkthrough
 
-## Project in one paragraph
+## TLDR (one paragraph)
 
 Adaptive Resource Lab is a small, deterministic simulator for a systems
-decision: when a request arrives, which constrained resource should receive
+decision. When a request arrives, which constrained resource should receive
 it? It routes work to capacity-one servers with different service speeds,
 costs, and failure probabilities. The project is interesting because choosing
-the locally fast-looking server can build a long queue, and a learning policy
+the locally fast *looking* server can build a long queue, and a learning policy
 does not see a decision's result until the request completes. It compares
 simple routing rules in a stable environment and after a hidden service-time
 regime change.
@@ -14,8 +14,8 @@ regime change.
 ## Main components
 
 - `Request` holds information present at arrival: an ID, arrival time, and
-  optional size, priority, and SLA fields. The current policies do not use
-  priority or SLA.
+  optional size, priority, and Service Level Agreement (SLA) fields. The current 
+  policies do not use priority or SLA.
 - `ServerConfig` is immutable server configuration: ID, mean service time,
   cost per request, failure probability, and capacity. The simulator currently
   accepts capacity `1` only.
@@ -36,9 +36,7 @@ regime change.
   trials, aggregate metrics, and write CSVs. `plotting.py` only turns those
   summaries into PNG charts.
 
-## One request end to end
-
-For each request, the simulator:
+## End-to-end workflow
 
 1. Receives the request at its `arrival_time`.
 2. Delivers outcomes that completed at or before that time to the policy.
@@ -209,29 +207,3 @@ latency, but remains above Least Loaded (`5.171`) under this heavy load.
   resource manager, or production telemetry.
 - No result claims that a policy is universally best; workloads and objectives
   can change the ranking.
-
-## Interview explanation
-
-This project simulates request routing across small, heterogeneous servers. A
-server can be fast but expensive or slow but cheap, and each processes only one
-request at a time. The architecture separates domain data, the FIFO server
-model, policies, a simulator that handles delayed feedback, streaming metrics,
-and reproducible experiments. I compare random, round-robin, queue-aware
-least-loaded, epsilon-greedy, UCB, and sliding-window UCB policies. The most
-interesting result is that policies can learn the fastest intrinsic server yet
-have poor total latency because they build a queue there. The engineering
-challenge was making arrival order, completion feedback, queue refreshes, and
-service-time changes deterministic. A possible next extension is capacity
-greater than one with an objective that balances queue delay and service time.
-
-## Questions the student should be able to answer
-
-- [ ] Why is Least Loaded better in the current heavy-load scenario?
-- [ ] Why did epsilon-greedy learn a fast server but still perform poorly?
-- [ ] How does UCB exploration differ from epsilon-greedy exploration?
-- [ ] Why does delayed feedback matter during an initial burst of requests?
-- [ ] Why do regime changes hurt historical averages?
-- [ ] What does the sliding window change in the current implementation?
-- [ ] Why run multiple trials instead of reporting a single seed?
-- [ ] What guarantees reproducibility in the simulator and experiments?
-- [ ] What would need to change to support capacity greater than one?
