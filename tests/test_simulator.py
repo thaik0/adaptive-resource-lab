@@ -18,6 +18,7 @@ from adaptive_resource_lab import (
     ServiceTimeChange,
     Simulator,
     UCBPolicy,
+    WorkloadServiceProfile,
 )
 
 
@@ -564,3 +565,26 @@ def test_no_service_time_changes_preserve_outcomes_metrics_and_feedback_order() 
     assert [outcome.request_id for outcome in second_outcomes] == [0, 1, 2, 3, 4]
     assert second_collector.summary() == first_collector.summary()
     assert second_policy.observed_request_ids == first_policy.observed_request_ids
+
+
+def test_scalar_service_time_changes_are_rejected_for_profile_servers() -> None:
+    profile_config = ServerConfig(
+        server_id=0,
+        mean_service_time=1.0,
+        cost_per_request=0.0,
+        failure_probability=0.0,
+        workload_service_profile=WorkloadServiceProfile(
+            small=0.5,
+            medium=1.0,
+            large=2.0,
+        ),
+    )
+
+    with pytest.raises(ValueError, match="workload-service profiles"):
+        Simulator(
+            [profile_config],
+            RoundRobinPolicy(),
+            service_time_changes=[
+                ServiceTimeChange(time=0.0, server_id=0, new_mean_service_time=2.0)
+            ],
+        )

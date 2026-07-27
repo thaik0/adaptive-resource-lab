@@ -19,6 +19,7 @@ from .models import Request, ServerConfig
 from .policies import (
     EpsilonGreedyPolicy,
     LeastLoadedPolicy,
+    QueueAwareUCBPolicy,
     RandomPolicy,
     RoundRobinPolicy,
     RoutingPolicy,
@@ -41,6 +42,7 @@ POLICY_FACTORIES: dict[str, PolicyFactory] = {
     "Least Loaded": LeastLoadedPolicy,
     "Epsilon Greedy": lambda: EpsilonGreedyPolicy(epsilon=0.1),
     "UCB": lambda: UCBPolicy(alpha=1.0),
+    "Queue-Aware UCB": lambda: QueueAwareUCBPolicy(alpha=1.0),
     "Sliding-Window UCB": lambda: SlidingWindowUCBPolicy(
         alpha=1.0, window_size=50
     ),

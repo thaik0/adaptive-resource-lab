@@ -1,10 +1,12 @@
 import random
+from types import SimpleNamespace
 
 import pytest
 
 from adaptive_resource_lab import (
     EpsilonGreedyPolicy,
     LeastLoadedPolicy,
+    QueueAwareUCBPolicy,
     RandomPolicy,
     Request,
     RequestOutcome,
@@ -12,6 +14,7 @@ from adaptive_resource_lab import (
     Server,
     ServerConfig,
     SlidingWindowUCBPolicy,
+    Simulator,
     UCBPolicy,
 )
 
@@ -485,6 +488,208 @@ def test_ucb_is_rng_independent_and_reset_restores_cold_start_order() -> None:
     )
 
     assert (first, second, reset_first) == (0, 1, 0)
+
+
+@pytest.mark.parametrize("alpha", (-0.1, float("inf"), float("-inf"), float("nan")))
+def test_queue_aware_ucb_rejects_negative_or_nonfinite_alpha(alpha: float) -> None:
+    with pytest.raises(ValueError, match="alpha"):
+        QueueAwareUCBPolicy(alpha=alpha)
+
+
+def test_queue_aware_ucb_accepts_default_and_zero_alpha() -> None:
+    assert QueueAwareUCBPolicy().alpha == 1.0
+    assert QueueAwareUCBPolicy(alpha=0.0).alpha == 0.0
+
+
+def test_queue_aware_ucb_rejects_an_empty_server_collection() -> None:
+    with pytest.raises(ValueError, match="empty server collection"):
+        QueueAwareUCBPolicy().select_server(
+            Request(request_id=0, arrival_time=0.0), [], random.Random(0)
+        )
+
+
+def test_queue_aware_ucb_cold_start_and_unobserved_feedback_are_deterministic() -> None:
+    policy = QueueAwareUCBPolicy()
+    servers = [
+        Server(ServerConfig(20, 1.0, 0.0, 0.0)),
+        Server(ServerConfig(10, 1.0, 0.0, 0.0)),
+        Server(ServerConfig(30, 1.0, 0.0, 0.0)),
+    ]
+    request = Request(request_id=0, arrival_time=0.0)
+
+    assert [
+        policy.select_server(request, servers, ForbiddenRng())  # type: ignore[arg-type]
+        for _ in servers
+    ] == [0, 1, 2]
+    policy.observe(make_outcome(20, 1.0))
+
+    # Servers without a completed observation remain eligible without reading
+    # their hidden configurations; lowest selection count breaks their tie.
+    assert policy.select_server(request, servers, ForbiddenRng()) == 1  # type: ignore[arg-type]
+    assert policy.selection_counts == {20: 1, 10: 2, 30: 1}
+    assert policy.observation_counts == {20: 1}
+
+
+def test_queue_aware_ucb_learns_service_time_only_and_copies_statistics() -> None:
+    policy = QueueAwareUCBPolicy()
+    servers = make_servers(2)
+    request = Request(request_id=0, arrival_time=0.0)
+    policy.select_server(request, servers, ForbiddenRng())  # type: ignore[arg-type]
+    policy.select_server(request, servers, ForbiddenRng())  # type: ignore[arg-type]
+
+    policy.observe(make_outcome(0, 1.0, queue_delay=50.0))
+    policy.observe(make_outcome(0, 3.0, succeeded=False, start_time=20.0))
+    policy.observe(make_outcome(1, 5.0, queue_delay=0.25))
+    selection_counts = policy.selection_counts
+    observation_counts = policy.observation_counts
+    estimates = policy.estimated_mean_service_times
+    selection_counts[0] = 100
+    observation_counts[0] = 100
+    estimates[0] = 100.0
+
+    assert policy.selection_counts == {0: 1, 1: 1}
+    assert policy.observation_counts == {0: 2, 1: 1}
+    assert policy.estimated_mean_service_times == {0: 2.0, 1: 5.0}
+
+    policy.reset()
+
+    assert policy.observation_counts == {}
+    assert policy.selection_counts == {}
+    assert policy.estimated_mean_service_times == {}
+    assert policy.select_server(request, servers, ForbiddenRng()) == 0  # type: ignore[arg-type]
+
+
+def _warm_queue_aware_policy(
+    policy: QueueAwareUCBPolicy,
+    servers: list[Server],
+    observations: tuple[tuple[int, float], ...],
+) -> None:
+    """Complete the same controlled cold start for queue-aware policy tests."""
+    request = Request(request_id=0, arrival_time=0.0)
+    for _ in servers:
+        policy.select_server(request, servers, ForbiddenRng())  # type: ignore[arg-type]
+    for server_id, service_time in observations:
+        policy.observe(make_outcome(server_id, service_time))
+
+
+def test_queue_aware_ucb_prefers_a_slower_idle_server_over_a_fast_busy_one() -> None:
+    policy = QueueAwareUCBPolicy(alpha=0.0)
+    servers = make_servers(2)
+    _warm_queue_aware_policy(policy, servers, ((0, 0.8), (1, 1.2)))
+    servers[0].state.active_requests = 1
+    servers[0].state.queued_requests = 4
+
+    assert policy.select_server(Request(0, 0.0), servers, ForbiddenRng()) == 1  # type: ignore[arg-type]
+
+
+def test_queue_aware_ucb_uses_learned_speed_load_and_sequence_ties() -> None:
+    faster_policy = QueueAwareUCBPolicy(alpha=0.0)
+    faster_servers = make_servers(2)
+    _warm_queue_aware_policy(faster_policy, faster_servers, ((0, 0.8), (1, 1.2)))
+    assert faster_policy.select_server(Request(0, 0.0), faster_servers, ForbiddenRng()) == 0  # type: ignore[arg-type]
+
+    lighter_policy = QueueAwareUCBPolicy(alpha=0.0)
+    lighter_servers = make_servers(2)
+    _warm_queue_aware_policy(lighter_policy, lighter_servers, ((0, 1.0), (1, 1.0)))
+    lighter_servers[0].state.active_requests = 1
+    lighter_servers[0].state.queued_requests = 1
+    assert lighter_policy.select_server(Request(0, 0.0), lighter_servers, ForbiddenRng()) == 1  # type: ignore[arg-type]
+
+    tie_policy = QueueAwareUCBPolicy(alpha=0.0)
+    tie_servers = make_servers(2)
+    _warm_queue_aware_policy(tie_policy, tie_servers, ((0, 1.0), (1, 1.0)))
+    assert tie_policy.select_server(Request(0, 0.0), tie_servers, ForbiddenRng()) == 0  # type: ignore[arg-type]
+
+
+def test_queue_aware_ucb_uncertainty_can_outweigh_a_slightly_worse_mean() -> None:
+    policy = QueueAwareUCBPolicy(alpha=0.2)
+    servers = make_servers(2)
+    _warm_queue_aware_policy(
+        policy,
+        servers,
+        ((0, 1.0),) * 10 + ((1, 1.2),),
+    )
+
+    assert policy.select_server(Request(0, 0.0), servers, ForbiddenRng()) == 1  # type: ignore[arg-type]
+
+
+def test_queue_aware_ucb_clamps_negative_optimistic_service_time() -> None:
+    policy = QueueAwareUCBPolicy(alpha=1.0)
+    servers = make_servers(2)
+    _warm_queue_aware_policy(policy, servers, ((0, 0.001), (1, 0.001)))
+
+    assert policy._optimistic_service_time(0, 2) == pytest.approx(1e-9)
+
+
+def test_queue_aware_ucb_needs_only_server_id_and_observable_queue_state() -> None:
+    policy = QueueAwareUCBPolicy(alpha=0.0)
+    servers = [
+        SimpleNamespace(
+            config=SimpleNamespace(server_id=20),
+            state=SimpleNamespace(total_requests_in_system=5),
+        ),
+        SimpleNamespace(
+            config=SimpleNamespace(server_id=10),
+            state=SimpleNamespace(total_requests_in_system=0),
+        ),
+    ]
+    request = Request(0, 0.0)
+    for _ in servers:
+        policy.select_server(request, servers, ForbiddenRng())  # type: ignore[arg-type]
+    policy.observe(make_outcome(20, 0.8))
+    policy.observe(make_outcome(10, 1.2))
+
+    assert policy.select_server(request, servers, ForbiddenRng()) == 1  # type: ignore[arg-type]
+    servers[0].state.total_requests_in_system = 0
+    servers[1].state.total_requests_in_system = 5
+    assert policy.select_server(request, servers, ForbiddenRng()) == 0  # type: ignore[arg-type]
+
+
+class RecordingQueueAwareUCBPolicy(QueueAwareUCBPolicy):
+    """Record feedback and visible queue state around real simulator decisions."""
+
+    def __init__(self, alpha: float = 1.0) -> None:
+        super().__init__(alpha=alpha)
+        self.observations_before_selection: list[dict[int, int]] = []
+        self.loads_before_selection: list[tuple[int, ...]] = []
+
+    def select_server(
+        self,
+        request: Request,
+        servers: list[Server],
+        rng: random.Random,
+    ) -> int:
+        self.observations_before_selection.append(self.observation_counts)
+        self.loads_before_selection.append(
+            tuple(server.state.total_requests_in_system for server in servers)
+        )
+        return super().select_server(request, servers, rng)
+
+
+def test_queue_aware_ucb_receives_delayed_feedback_and_visible_queues_from_simulator() -> None:
+    seed = 36
+    expected_rng = random.Random(seed)
+    first_service_time = expected_rng.expovariate(1.0)
+    expected_rng.random()
+    policy = RecordingQueueAwareUCBPolicy(alpha=0.0)
+    configs = [
+        ServerConfig(0, 1.0, 0.5, 0.0),
+        ServerConfig(1, 100.0, 0.5, 0.0),
+    ]
+    requests = [
+        Request(request_id=0, arrival_time=0.0),
+        Request(request_id=1, arrival_time=0.0),
+        Request(request_id=2, arrival_time=first_service_time),
+    ]
+
+    outcomes = Simulator(configs, policy, seed=seed).run(requests)
+
+    assert [outcome.request_id for outcome in outcomes] == [0, 1, 2]
+    assert [outcome.server_id for outcome in outcomes] == [0, 1, 1]
+    assert policy.observations_before_selection == [{}, {}, {0: 1}]
+    assert policy.loads_before_selection == [(0, 0), (1, 0), (0, 1)]
+    assert policy.selection_counts == {0: 1, 1: 2}
+    assert policy.observation_counts == {0: 1, 1: 2}
 
 
 @pytest.mark.parametrize("alpha", (-0.1, float("inf"), float("-inf"), float("nan")))

@@ -7,10 +7,13 @@ from .models import (
     ServerConfig,
     ServerState,
     ServiceTimeChange,
+    WorkloadClass,
+    WorkloadServiceProfile,
 )
 from .policies import (
     EpsilonGreedyPolicy,
     LeastLoadedPolicy,
+    QueueAwareUCBPolicy,
     RandomPolicy,
     RoundRobinPolicy,
     RoutingPolicy,
@@ -26,6 +29,8 @@ __all__ = [
     "ServerConfig",
     "ServerState",
     "ServiceTimeChange",
+    "WorkloadClass",
+    "WorkloadServiceProfile",
     "Server",
     "Simulator",
     "MetricsCollector",
@@ -36,5 +41,6 @@ __all__ = [
     "LeastLoadedPolicy",
     "EpsilonGreedyPolicy",
     "UCBPolicy",
+    "QueueAwareUCBPolicy",
     "SlidingWindowUCBPolicy",
 ]

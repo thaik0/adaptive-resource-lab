@@ -8,6 +8,8 @@ from adaptive_resource_lab import (
     ServerConfig,
     ServerState,
     ServiceTimeChange,
+    WorkloadClass,
+    WorkloadServiceProfile,
 )
 
 
@@ -19,6 +21,56 @@ def test_request_construction_and_defaults() -> None:
     assert request.size == 1.0
     assert request.priority == 0
     assert request.sla is None
+    assert request.workload_class is WorkloadClass.MEDIUM
+
+
+def test_workload_classes_are_stable_and_request_stores_explicit_class() -> None:
+    assert [workload_class.value for workload_class in WorkloadClass] == [
+        "small",
+        "medium",
+        "large",
+    ]
+    request = Request(
+        request_id=1,
+        arrival_time=0.0,
+        workload_class=WorkloadClass.LARGE,
+    )
+
+    assert request.workload_class is WorkloadClass.LARGE
+
+
+def test_request_rejects_an_invalid_workload_class() -> None:
+    with pytest.raises(TypeError, match="workload_class"):
+        Request(request_id=1, arrival_time=0.0, workload_class="small")  # type: ignore[arg-type]
+
+
+def test_workload_service_profile_selects_means_and_is_immutable() -> None:
+    profile = WorkloadServiceProfile(small=0.45, medium=1.0, large=2.2)
+
+    assert profile.mean_for(WorkloadClass.SMALL) == 0.45
+    assert profile.mean_for(WorkloadClass.MEDIUM) == 1.0
+    assert profile.mean_for(WorkloadClass.LARGE) == 2.2
+    with pytest.raises(FrozenInstanceError):
+        profile.small = 1.0  # type: ignore[misc]
+
+
+@pytest.mark.parametrize(
+    ("field_name", "value"),
+    [
+        ("small", 0.0),
+        ("medium", -1.0),
+        ("large", float("nan")),
+        ("small", float("inf")),
+    ],
+)
+def test_workload_service_profile_rejects_invalid_means(
+    field_name: str, value: float
+) -> None:
+    means = {"small": 0.5, "medium": 1.0, "large": 2.0}
+    means[field_name] = value
+
+    with pytest.raises(ValueError, match=field_name):
+        WorkloadServiceProfile(**means)
 
 
 @pytest.mark.parametrize(
