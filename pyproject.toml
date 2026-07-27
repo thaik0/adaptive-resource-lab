@@ -10,6 +10,9 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = ["matplotlib>=3.8"]
 
+[project.scripts]
+arl = "adaptive_resource_lab.cli:main"
+
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
 

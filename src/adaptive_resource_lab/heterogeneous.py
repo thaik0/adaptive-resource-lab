@@ -19,7 +19,6 @@ from statistics import mean, stdev
 
 from .baseline import (
     ARRIVAL_INTERVAL,
-    POLICY_NAMES,
     build_policy,
 )
 from .metrics import MetricsCollector
@@ -30,7 +29,8 @@ from .models import (
     WorkloadClass,
     WorkloadServiceProfile,
 )
-from .policies import ContextualQueueAwareUCBPolicy, RoutingPolicy
+from .policies import RoutingPolicy
+from .policy_registry import HETEROGENEOUS_POLICY_IDENTIFIERS, policy_definition
 from .simulator import Simulator
 
 DEFAULT_OUTPUT_DIR = Path("results/heterogeneous")
@@ -43,14 +43,19 @@ WORKLOAD_CLASSES = (
     WorkloadClass.MEDIUM,
     WorkloadClass.LARGE,
 )
-CONTEXTUAL_QUEUE_AWARE_UCB_NAME = "Contextual Queue-Aware UCB"
-HETEROGENEOUS_POLICY_NAMES = (*POLICY_NAMES, CONTEXTUAL_QUEUE_AWARE_UCB_NAME)
+CONTEXTUAL_QUEUE_AWARE_UCB_NAME = policy_definition(
+    "contextual_queue_aware_ucb"
+).display_name
+HETEROGENEOUS_POLICY_NAMES = tuple(
+    policy_definition(identifier).display_name
+    for identifier in HETEROGENEOUS_POLICY_IDENTIFIERS
+)
 
 
 def build_heterogeneous_policy(policy_name: str) -> RoutingPolicy:
     """Build one existing policy or the contextual policy for this scenario."""
     if policy_name == CONTEXTUAL_QUEUE_AWARE_UCB_NAME:
-        return ContextualQueueAwareUCBPolicy(alpha=1.0)
+        return policy_definition("contextual_queue_aware_ucb").factory()
     return build_policy(policy_name)
 
 
@@ -461,6 +466,7 @@ def run_experiment(
     seeds: Sequence[int] = DEFAULT_TRIAL_SEEDS,
     policy_names: Sequence[str] = HETEROGENEOUS_POLICY_NAMES,
     workload_seed: int = DEFAULT_WORKLOAD_SEED,
+    print_summary: bool = True,
 ) -> ExperimentResult:
     """Run the canonical heterogeneous experiment and write its artifacts."""
     workload = build_requests(request_count, workload_seed=workload_seed)
@@ -474,7 +480,8 @@ def run_experiment(
     from .plotting import create_heterogeneous_plots
 
     create_heterogeneous_plots(summaries, output_dir)
-    print(format_console_summary(summaries))
+    if print_summary:
+        print(format_console_summary(summaries))
     return ExperimentResult(trials=tuple(trials), summaries=tuple(summaries))
 
 

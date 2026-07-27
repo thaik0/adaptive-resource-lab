@@ -295,6 +295,7 @@ def run_experiment(
     request_count: int = DEFAULT_REQUEST_COUNT,
     seeds: Sequence[int] = DEFAULT_TRIAL_SEEDS,
     policy_names: Sequence[str] = POLICY_NAMES,
+    print_summary: bool = True,
 ) -> ExperimentResult:
     """Run the canonical regime change, write outputs, and print a report."""
     workload = build_requests(request_count)
@@ -308,7 +309,8 @@ def run_experiment(
     from .plotting import create_regime_change_plots
 
     create_regime_change_plots(summaries, output_dir)
-    print(format_console_summary(summaries))
+    if print_summary:
+        print(format_console_summary(summaries))
     return ExperimentResult(trials=tuple(trials), summaries=tuple(summaries))
 
 

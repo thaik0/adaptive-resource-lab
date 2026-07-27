@@ -205,6 +205,7 @@ tempCodeRunnerFile.py
 
 # Generated baseline experiment outputs
 results/baseline/
+results/config_runs/
 
 # Ruff stuff:
 .ruff_cache/

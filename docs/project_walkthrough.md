@@ -38,6 +38,31 @@ regime change, and when server quality depends on workload type.
   trials, aggregate metrics, and write CSVs. `plotting.py` only turns those
   summaries into PNG charts.
 
+## Config-driven orchestration
+
+The command-line runner adds a small layer around the existing experiment
+modules:
+
+```text
+Experiment definition
+        ↓
+Run configuration
+        ↓
+Experiment runner
+        ↓
+Simulator trials
+        ↓
+Metrics / plots
+```
+
+Scenario builders in `baseline.py`, `regime_change.py`, and
+`heterogeneous.py` define what an experiment means: servers, workload,
+service-time changes, and canonical policy behavior. A JSON configuration only
+defines how one run should execute: the experiment identifier, selected policy
+identifiers, explicit trial seeds, and output directory. The runner validates
+those choices, maps them to the existing scenario functions, and leaves the
+simulator independent of both the CLI and configuration format.
+
 ## End-to-end workflow
 
 1. Receives the request at its `arrival_time`.

@@ -1,0 +1,10 @@
+{
+  "experiment": "heterogeneous",
+  "policies": [
+    "least_loaded",
+    "queue_aware_ucb",
+    "contextual_queue_aware_ucb"
+  ],
+  "seeds": [0, 1, 2],
+  "output_dir": "results/config_runs/heterogeneous_quick"
+}
