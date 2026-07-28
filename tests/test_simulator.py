@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections import Counter
+import inspect
 import random
 from collections.abc import Sequence
 
@@ -221,6 +223,31 @@ def test_policies_observe_all_server_queues_refreshed_at_each_arrival() -> None:
         ((1, 0), (0, 0)),
         ((1, 0), (0, 0)),
     ]
+
+
+def test_simulator_does_not_repeat_the_selected_server_pre_assignment_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The simulator's all-server routing refresh satisfies ``process`` first."""
+    refresh_calls: Counter[str] = Counter()
+    original_refresh_state = Server.refresh_state
+
+    def record_refresh_state(server: Server, current_time: float) -> None:
+        caller = inspect.currentframe().f_back
+        assert caller is not None
+        refresh_calls[caller.f_code.co_name] += 1
+        original_refresh_state(server, current_time)
+
+    monkeypatch.setattr(Server, "refresh_state", record_refresh_state)
+    simulator = Simulator([make_config(0), make_config(1)], RoundRobinPolicy(), seed=52)
+
+    simulator.run(
+        [Request(request_id=index, arrival_time=float(index)) for index in range(3)]
+    )
+
+    # Two servers are refreshed before each decision. ``process`` refreshes
+    # only after recording its assignment, so the following arrival observes it.
+    assert refresh_calls == {"run": 6, "process": 3}
 
 
 def test_policy_feedback_arrives_at_or_before_the_next_request_arrival() -> None:

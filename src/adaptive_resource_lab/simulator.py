@@ -51,7 +51,10 @@ class Simulator:
         For each arrival, the simulator first delivers completion feedback due
         by that time, applies due hidden environment changes, and refreshes
         policy-visible queue state. It then asks the policy for an assignment.
-        Feedback for that new assignment is withheld until completion.
+        That all-server refresh satisfies the selected server's pre-assignment
+        refresh contract. ``Server.process`` still refreshes after adding the
+        request to preserve its direct-call behavior and immediate visible
+        state. Feedback for that new assignment is withheld until completion.
 
         Outcomes are still returned in stable arrival-time order. A supplied
         collector is never reset; callers own its lifecycle and may accumulate
@@ -85,7 +88,9 @@ class Simulator:
                     "routing policy returned invalid server index "
                     f"{server_index}; expected an index from 0 to {len(self.servers) - 1}"
                 )
-            outcome = self.servers[server_index].process(request, self._rng)
+            outcome = self.servers[server_index].process(
+                request, self._rng, state_is_current=True
+            )
             if metrics_collector is not None:
                 metrics_collector.record(outcome)
             outcomes.append(outcome)

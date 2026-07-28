@@ -67,15 +67,28 @@ class Server:
         self.state.active_requests = min(outstanding_requests, 1)
         self.state.queued_requests = max(outstanding_requests - 1, 0)
 
-    def process(self, request: Request, rng: random.Random) -> RequestOutcome:
+    def process(
+        self,
+        request: Request,
+        rng: random.Random,
+        *,
+        state_is_current: bool = False,
+    ) -> RequestOutcome:
         """Process one request and return its simulated outcome.
 
         The request joins this server's first-come, first-served queue. Its
         completion time remains outstanding until a later state refresh reaches
         that time. The currently active hidden mean is used only for this new
         assignment; a later service-time change cannot alter this outcome.
+
+        Direct callers retain the defensive pre-assignment refresh. The
+        simulator may set ``state_is_current`` only after it has refreshed
+        every server at this request's arrival time, before routing. The
+        post-assignment refresh preserves the immediate visible state for
+        direct callers and for the simulator after its final assignment.
         """
-        self.refresh_state(request.arrival_time)
+        if not state_is_current:
+            self.refresh_state(request.arrival_time)
         start_time = max(request.arrival_time, self.next_available_time)
         queue_delay = start_time - request.arrival_time
         if self.config.workload_service_profile is None:
