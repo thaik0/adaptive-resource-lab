@@ -283,9 +283,20 @@ def run_trial(
     *,
     trial: int = 0,
     requests: Sequence[Request] | None = None,
+    request_count: int = DEFAULT_REQUEST_COUNT,
+    workload_seed: int = DEFAULT_WORKLOAD_SEED,
 ) -> TrialResult:
-    """Run one independently seeded policy trial against a fixed workload."""
-    workload = build_requests() if requests is None else list(requests)
+    """Run one independently seeded policy trial against a fixed workload.
+
+    Supplying requests retains the existing direct-workload behavior.  When
+    requests are omitted, the optional count and workload seed construct the
+    same canonical workload by default and permit internal benchmark scaling.
+    """
+    workload = (
+        build_requests(request_count, workload_seed=workload_seed)
+        if requests is None
+        else list(requests)
+    )
     requests_by_id = {request.request_id: request for request in workload}
     if len(requests_by_id) != len(workload):
         raise ValueError("heterogeneous requests must have unique request IDs")

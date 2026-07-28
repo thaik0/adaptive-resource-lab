@@ -93,6 +93,38 @@ simple task metadata goes into the process and immutable trial metrics return
 to the parent. The parent alone writes CSVs and plots after every trial has
 succeeded.
 
+### Why the first parallel timing was modest
+
+The first full baseline measurements were approximately `0.69s` with one
+worker and `0.51s` with four workers. That is a real reduction, but it is far
+from four times faster because each canonical trial is small. Starting Python
+processes, importing worker code, serializing task metadata and returned
+metrics, and coordinating completed tasks all have fixed costs. Aggregation,
+CSV output, and plotting also remain parent-side serial work in a configured
+run. Those fixed and serial portions take up a larger share of a short job
+than they do of a longer one.
+
+The benchmark command separates core trial execution from those normal output
+steps. It runs the balanced heterogeneous workload with Contextual Queue-Aware
+UCB at 600, 6,000, and (in the full preset) 60,000 requests, with one, two,
+and four workers. The same deterministic task executor is used in every case,
+but benchmark output is limited to machine-dependent timing rows rather than
+normal experiment artifacts.
+
+Two useful, intuitive measurements are:
+
+```text
+speedup = serial time / parallel time
+parallel efficiency = speedup / worker count
+```
+
+For example, a four-worker result with `3.2x` speedup has `0.8` (80%) parallel
+efficiency. Parallelism does not automatically make a program N times faster
+with N workers: it needs enough independent simulation work to amortize
+process startup and coordination, and any remaining serial work still limits
+the end-to-end result. Benchmark numbers depend on the current machine and
+system load, so they guide profiling rather than establish a universal claim.
+
 ## End-to-end workflow
 
 1. Receives the request at its `arrival_time`.

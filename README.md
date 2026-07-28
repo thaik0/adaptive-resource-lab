@@ -113,6 +113,33 @@ For example:
 Configs select a canonical experiment, policy subset, seed set, and output
 directory. They do not redefine servers, workloads, or simulator behavior.
 
+### Performance benchmark
+
+The benchmark scales the same heterogeneous simulation across larger request
+counts and different worker counts to measure where multiprocessing starts
+paying off. It uses Contextual Queue-Aware UCB as one representative
+queue-aware learning policy and measures trial execution/collection only, not
+normal aggregation, CSV artifacts, or plots.
+
+```bash
+arl benchmark --preset quick
+arl benchmark --preset full
+# or
+python -m adaptive_resource_lab benchmark --preset quick
+```
+
+`quick` runs 8 trials at 600 and 6,000 requests with 1, 2, and 4 workers.
+`full` runs 20 trials at 600, 6,000, and 60,000 requests with those same
+worker counts and three timing repetitions. The table reports mean and minimum
+runtime, requests/second, speedup (`serial time / parallel time`), and parallel
+efficiency (`speedup / worker count`). Throughput, speedup, and efficiency use
+the minimum of each repetition set to reduce the effect of short system
+interruptions. Measurements overwrite
+`benchmarks/results/benchmark_results.csv`, which is ignored by Git.
+
+Benchmark numbers depend on the machine and current system load; they are
+evidence for future profiling, not universal performance claims.
+
 The public package supports direct use as well:
 
 ```python
@@ -147,6 +174,7 @@ configs/                    Example JSON run configurations
 experiments/                Canonical runnable entry points
 tests/                      Behavioral and deterministic regression tests
 results/                    Generated plots and CSV artifacts
+benchmarks/results/         Local machine-dependent benchmark CSV (ignored)
 docs/project_walkthrough.md Detailed model and results guide
 ```
 

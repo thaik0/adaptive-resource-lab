@@ -25,13 +25,20 @@ T = TypeVar("T", bound=TrialResult)
 
 @dataclass(frozen=True)
 class TrialTask:
-    """One independent configured trial and its requested presentation order."""
+    """One independent trial and its requested presentation order.
+
+    ``request_count`` and ``workload_seed`` are internal workload overrides
+    used by the performance benchmark.  Configured experiment tasks leave
+    both fields as ``None``, preserving the scenario's canonical defaults.
+    """
 
     experiment: str
     policy_id: str
     seed: int
     policy_order: int
     seed_order: int
+    request_count: int | None = None
+    workload_seed: int | None = None
 
 
 @dataclass(frozen=True)
@@ -88,11 +95,21 @@ def run_configured_experiment(
     simulator, metric collector, and scenario workload.  The parent restores
     config order before aggregating and writing the final artifacts.
     """
-    validate_worker_count(workers)
     tasks = build_trial_tasks(config)
+    trial_results = execute_trial_tasks(tasks, workers)
+    return _aggregate_and_write(config, trial_results)
+
+
+def execute_trial_tasks(tasks: tuple[TrialTask, ...], workers: int) -> list[TrialResult]:
+    """Execute independent tasks and return results in stable task order.
+
+    This is the execution-and-collection path shared by configured runs and
+    the benchmark.  It deliberately performs no aggregation, CSV writing, or
+    plot generation.
+    """
+    validate_worker_count(workers)
     completed_trials = _execute_trial_tasks(tasks, workers)
-    ordered_trials = _restore_task_order(completed_trials)
-    return _aggregate_and_write(config, ordered_trials)
+    return [completed.result for completed in _restore_task_order(completed_trials)]
 
 
 def _execute_trial_tasks(
@@ -143,8 +160,13 @@ def _run_trial_task(task: TrialTask) -> _CompletedTrial:
             policy_name, task.seed, trial=task.seed_order
         )
     elif task.experiment == "heterogeneous":
+        heterogeneous_arguments: dict[str, int] = {}
+        if task.request_count is not None:
+            heterogeneous_arguments["request_count"] = task.request_count
+        if task.workload_seed is not None:
+            heterogeneous_arguments["workload_seed"] = task.workload_seed
         result = heterogeneous.run_trial(
-            policy_name, task.seed, trial=task.seed_order
+            policy_name, task.seed, trial=task.seed_order, **heterogeneous_arguments
         )
     else:
         raise ValueError(f"unsupported experiment {task.experiment!r}")
@@ -165,10 +187,9 @@ def _restore_task_order(
 
 
 def _aggregate_and_write(
-    config: ExperimentRunConfig, completed_trials: list[_CompletedTrial]
+    config: ExperimentRunConfig, trial_results: list[TrialResult]
 ) -> ExperimentResult:
     """Aggregate and write only after every configured trial succeeded."""
-    trial_results = [completed.result for completed in completed_trials]
     output_dir = Path(config.output_dir)
 
     if config.experiment == "baseline":

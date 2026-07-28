@@ -60,6 +60,31 @@ def test_workers_argument_is_forwarded_to_the_runner(
     assert captured_workers == [2]
 
 
+def test_benchmark_command_forwards_the_selected_preset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_presets: list[str] = []
+
+    def fake_benchmark(preset: str) -> tuple[object, ...]:
+        captured_presets.append(preset)
+        return ()
+
+    monkeypatch.setattr(cli, "run_benchmark", fake_benchmark)
+
+    assert cli.main(["benchmark", "--preset", "quick"]) == 0
+    assert captured_presets == ["quick"]
+
+
+def test_unknown_benchmark_preset_exits_with_a_readable_error(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as error:
+        cli.main(["benchmark", "--preset", "not-a-preset"])
+
+    assert error.value.code != 0
+    assert "Unknown benchmark preset" in capsys.readouterr().err
+
+
 def test_invalid_config_returns_a_readable_nonzero_exit(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

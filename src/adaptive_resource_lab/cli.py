@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from time import perf_counter
 
+from .benchmark import BenchmarkConfigurationError, run_benchmark
 from .config import ConfigurationError, load_experiment_config
 from .runner import TrialExecutionError, run_configured_experiment
 
@@ -28,6 +29,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=1,
         help="number of process workers for independent trials (default: 1)",
     )
+    benchmark_parser = subparsers.add_parser(
+        "benchmark", help="measure heterogeneous trial execution at fixed scales"
+    )
+    benchmark_parser.add_argument(
+        "--preset",
+        default="quick",
+        help="fixed benchmark preset to run: quick (default) or full",
+    )
     return parser
 
 
@@ -35,6 +44,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Run the CLI and return a process status code for callers and tests."""
     parser = build_parser()
     arguments = parser.parse_args(argv)
+    if arguments.command == "benchmark":
+        try:
+            run_benchmark(arguments.preset)
+        except BenchmarkConfigurationError as error:
+            parser.error(str(error))
+        return 0
+
     if arguments.command != "run":
         parser.error(f"unsupported command {arguments.command!r}")
 
