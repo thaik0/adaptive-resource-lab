@@ -16,15 +16,8 @@ from statistics import mean, stdev
 
 from .metrics import MetricsCollector
 from .models import Request, ServerConfig
-from .policies import (
-    EpsilonGreedyPolicy,
-    LeastLoadedPolicy,
-    RandomPolicy,
-    RoundRobinPolicy,
-    RoutingPolicy,
-    SlidingWindowUCBPolicy,
-    UCBPolicy,
-)
+from .policies import RoutingPolicy
+from .policy_registry import BASELINE_POLICY_IDENTIFIERS, policy_definition
 from .simulator import Simulator
 
 DEFAULT_OUTPUT_DIR = Path("results/baseline")
@@ -36,14 +29,8 @@ SERVER_IDS = (0, 1, 2)
 PolicyFactory = Callable[[], RoutingPolicy]
 
 POLICY_FACTORIES: dict[str, PolicyFactory] = {
-    "Random": RandomPolicy,
-    "Round Robin": RoundRobinPolicy,
-    "Least Loaded": LeastLoadedPolicy,
-    "Epsilon Greedy": lambda: EpsilonGreedyPolicy(epsilon=0.1),
-    "UCB": lambda: UCBPolicy(alpha=1.0),
-    "Sliding-Window UCB": lambda: SlidingWindowUCBPolicy(
-        alpha=1.0, window_size=50
-    ),
+    policy_definition(identifier).display_name: policy_definition(identifier).factory
+    for identifier in BASELINE_POLICY_IDENTIFIERS
 }
 POLICY_NAMES = tuple(POLICY_FACTORIES)
 
@@ -327,6 +314,7 @@ def run_experiment(
     request_count: int = DEFAULT_REQUEST_COUNT,
     seeds: Sequence[int] = DEFAULT_TRIAL_SEEDS,
     policy_names: Sequence[str] = POLICY_NAMES,
+    print_summary: bool = True,
 ) -> ExperimentResult:
     """Run the fixed baseline, write its CSVs and plots, and print its summary."""
     workload = build_requests(request_count)
@@ -340,7 +328,8 @@ def run_experiment(
     from .plotting import create_baseline_plots
 
     create_baseline_plots(summaries, output_dir)
-    print(format_console_summary(summaries))
+    if print_summary:
+        print(format_console_summary(summaries))
     return ExperimentResult(trials=tuple(trials), summaries=tuple(summaries))
 
 

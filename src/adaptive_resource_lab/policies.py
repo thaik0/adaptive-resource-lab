@@ -8,7 +8,7 @@ import random
 from collections.abc import Sequence
 from typing import Protocol
 
-from .models import Request, RequestOutcome
+from .models import Request, RequestOutcome, WorkloadClass
 from .server import Server
 
 
@@ -276,6 +276,324 @@ class UCBPolicy:
         return -mean_service_time + self.alpha * sqrt(
             2.0 * log(total_observations) / observation_count
         )
+
+
+class QueueAwareUCBPolicy:
+    """Route with UCB service-time estimates adjusted for visible FIFO load.
+
+    Completed outcomes update only intrinsic service-time estimates.  At each
+    normal routing decision, the policy combines an optimistic estimate with
+    the observable request count to estimate the latency of one more request.
+    This is a project-specific heuristic for comparable-size requests on
+    capacity-one FIFO servers; it is not a general textbook UCB variant.
+    """
+
+    _MINIMUM_SERVICE_TIME = 1e-9
+
+    def __init__(self, alpha: float = 1.0) -> None:
+        if not isfinite(alpha) or alpha < 0.0:
+            raise ValueError("alpha must be finite and greater than or equal to 0.0")
+
+        self.alpha = alpha
+        self.reset()
+
+    @property
+    def selection_counts(self) -> dict[int, int]:
+        """Return a copy of each server's immediate assignment count."""
+        return dict(self._selection_counts)
+
+    @property
+    def observation_counts(self) -> dict[int, int]:
+        """Return a copy of the completed-outcome count for each server."""
+        return dict(self._observation_counts)
+
+    @property
+    def estimated_mean_service_times(self) -> dict[int, float]:
+        """Return a copy of each server's running mean service time."""
+        return dict(self._estimated_mean_service_times)
+
+    def reset(self) -> None:
+        """Clear assignment and learning state while retaining ``alpha``."""
+        self._selection_counts: dict[int, int] = {}
+        self._observation_counts: dict[int, int] = {}
+        self._estimated_mean_service_times: dict[int, float] = {}
+
+    def select_server(
+        self,
+        request: Request,
+        servers: Sequence[Server],
+        rng: random.Random,
+    ) -> int:
+        """Select by predicted latency using only completed feedback and load.
+
+        Servers receive one sequence-ordered assignment before any second
+        assignment.  After that, servers awaiting their first completion stay
+        in deterministic rotation by their assignment count, so no hidden
+        server configuration is needed while feedback is delayed.
+        """
+        if not servers:
+            raise ValueError("cannot select a server from an empty server collection")
+
+        for index, server in enumerate(servers):
+            if self._selection_counts.get(server.config.server_id, 0) == 0:
+                return self._record_selection(index, servers)
+
+        unobserved_indexes = [
+            index
+            for index, server in enumerate(servers)
+            if self._observation_counts.get(server.config.server_id, 0) == 0
+        ]
+        if unobserved_indexes:
+            selected_index = min(
+                unobserved_indexes,
+                key=lambda index: (
+                    self._selection_counts.get(servers[index].config.server_id, 0),
+                    index,
+                ),
+            )
+            return self._record_selection(selected_index, servers)
+
+        total_observations = sum(self._observation_counts.values())
+        selected_index = min(
+            range(len(servers)),
+            key=lambda index: (
+                self._predicted_latency(
+                    servers[index].config.server_id,
+                    servers[index].state.total_requests_in_system,
+                    total_observations,
+                ),
+                index,
+            ),
+        )
+        return self._record_selection(selected_index, servers)
+
+    def observe(self, outcome: RequestOutcome) -> None:
+        """Update one server's incremental mean from a completed outcome."""
+        server_id = outcome.server_id
+        old_count = self._observation_counts.get(server_id, 0)
+        new_count = old_count + 1
+        old_mean = self._estimated_mean_service_times.get(server_id, 0.0)
+
+        self._observation_counts[server_id] = new_count
+        self._estimated_mean_service_times[server_id] = old_mean + (
+            outcome.service_time - old_mean
+        ) / new_count
+
+    def _record_selection(self, index: int, servers: Sequence[Server]) -> int:
+        """Increment the selected server's immediate assignment count."""
+        server_id = servers[index].config.server_id
+        self._selection_counts[server_id] = self._selection_counts.get(server_id, 0) + 1
+        return index
+
+    def _predicted_latency(
+        self,
+        server_id: int,
+        outstanding_requests: int,
+        total_observations: int,
+    ) -> float:
+        """Estimate one new request's FIFO latency from learned speed and load."""
+        return (outstanding_requests + 1) * self._optimistic_service_time(
+            server_id, total_observations
+        )
+
+    def _optimistic_service_time(
+        self, server_id: int, total_observations: int
+    ) -> float:
+        """Return a positive lower-confidence estimate of service time."""
+        observation_count = self._observation_counts[server_id]
+        mean_service_time = self._estimated_mean_service_times[server_id]
+        bonus = self.alpha * sqrt(
+            2.0 * log(total_observations) / observation_count
+        )
+        return max(mean_service_time - bonus, self._MINIMUM_SERVICE_TIME)
+
+
+class ContextualQueueAwareUCBPolicy:
+    """Route with workload-specific UCB estimates and observable FIFO load.
+
+    ``Request.workload_class`` is a small, categorical context.  The policy
+    learns one running service-time mean for every ``(server_id,
+    workload_class)`` pair and uses only completed feedback.  Its latency
+    estimate treats outstanding work as if it had the current request's
+    service behavior, so mixed-class queues make this a useful heuristic, not
+    an exact expected completion-time model.
+    """
+
+    _MINIMUM_SERVICE_TIME = 1e-9
+
+    def __init__(self, alpha: float = 1.0) -> None:
+        if not isfinite(alpha) or alpha < 0.0:
+            raise ValueError("alpha must be finite and greater than or equal to 0.0")
+
+        self.alpha = alpha
+        self.reset()
+
+    @property
+    def selection_counts(self) -> dict[tuple[int, WorkloadClass], int]:
+        """Return copied immediate assignment counts by server and class."""
+        return dict(self._selection_counts)
+
+    @property
+    def observation_counts(self) -> dict[tuple[int, WorkloadClass], int]:
+        """Return copied completed-outcome counts by server and class."""
+        return dict(self._observation_counts)
+
+    @property
+    def estimated_mean_service_times(self) -> dict[tuple[int, WorkloadClass], float]:
+        """Return copied running service-time means by server and class."""
+        return dict(self._estimated_mean_service_times)
+
+    @property
+    def pending_request_contexts(self) -> dict[int, WorkloadClass]:
+        """Return copied request contexts awaiting delayed feedback."""
+        return dict(self._pending_request_context)
+
+    def reset(self) -> None:
+        """Clear contextual assignments and estimates while retaining ``alpha``."""
+        self._selection_counts: dict[tuple[int, WorkloadClass], int] = {}
+        self._observation_counts: dict[tuple[int, WorkloadClass], int] = {}
+        self._estimated_mean_service_times: dict[tuple[int, WorkloadClass], float] = {}
+        self._pending_request_context: dict[int, WorkloadClass] = {}
+
+    def select_server(
+        self,
+        request: Request,
+        servers: Sequence[Server],
+        rng: random.Random,
+    ) -> int:
+        """Select a server from contextual UCB estimates and visible load.
+
+        Each workload class has an independent sequence-ordered cold start.
+        If an entire class's initial assignments are still pending, or a pair
+        still lacks feedback, selection rotates deterministically among the
+        unobserved pairs by contextual assignment count and server index.
+        """
+        if not servers:
+            raise ValueError("cannot select a server from an empty server collection")
+
+        workload_class = request.workload_class
+        for index, server in enumerate(servers):
+            pair = (server.config.server_id, workload_class)
+            if self._selection_counts.get(pair, 0) == 0:
+                return self._record_selection(index, request, servers)
+
+        unobserved_indexes = [
+            index
+            for index, server in enumerate(servers)
+            if self._observation_counts.get(
+                (server.config.server_id, workload_class), 0
+            )
+            == 0
+        ]
+        if unobserved_indexes:
+            selected_index = min(
+                unobserved_indexes,
+                key=lambda index: (
+                    self._selection_counts.get(
+                        (servers[index].config.server_id, workload_class), 0
+                    ),
+                    index,
+                ),
+            )
+            return self._record_selection(selected_index, request, servers)
+
+        observation_counts = self._observation_counts
+        candidates: list[tuple[Server, tuple[int, WorkloadClass], int]] = []
+        total_context_observations = 0
+        for server in servers:
+            pair = (server.config.server_id, workload_class)
+            observation_count = observation_counts[pair]
+            candidates.append((server, pair, observation_count))
+            total_context_observations += observation_count
+
+        alpha = self.alpha
+        log_total_context_observations = log(total_context_observations)
+        estimated_mean_service_times = self._estimated_mean_service_times
+        minimum_service_time = self._MINIMUM_SERVICE_TIME
+        selected_index = 0
+        best_predicted_latency = float("inf")
+        for index, (server, pair, observation_count) in enumerate(candidates):
+            mean_service_time = estimated_mean_service_times[pair]
+            bonus = alpha * sqrt(
+                2.0 * log_total_context_observations / observation_count
+            )
+            optimistic_service_time = max(
+                mean_service_time - bonus,
+                minimum_service_time,
+            )
+            predicted_latency = (
+                server.state.total_requests_in_system + 1
+            ) * optimistic_service_time
+            if predicted_latency < best_predicted_latency:
+                selected_index = index
+                best_predicted_latency = predicted_latency
+
+        return self._record_selection(selected_index, request, servers)
+
+    def observe(self, outcome: RequestOutcome) -> None:
+        """Learn an assigned request's service time using its saved context."""
+        try:
+            workload_class = self._pending_request_context.pop(outcome.request_id)
+        except KeyError as error:
+            raise ValueError(
+                "cannot observe an outcome for unknown request ID "
+                f"{outcome.request_id}"
+            ) from error
+
+        pair = (outcome.server_id, workload_class)
+        old_count = self._observation_counts.get(pair, 0)
+        new_count = old_count + 1
+        old_mean = self._estimated_mean_service_times.get(pair, 0.0)
+
+        self._observation_counts[pair] = new_count
+        self._estimated_mean_service_times[pair] = old_mean + (
+            outcome.service_time - old_mean
+        ) / new_count
+
+    def _record_selection(
+        self,
+        index: int,
+        request: Request,
+        servers: Sequence[Server],
+    ) -> int:
+        """Record the immediate assignment and context needed for feedback."""
+        if request.request_id in self._pending_request_context:
+            raise ValueError(
+                "cannot register duplicate pending request ID "
+                f"{request.request_id}"
+            )
+
+        pair = (servers[index].config.server_id, request.workload_class)
+        self._selection_counts[pair] = self._selection_counts.get(pair, 0) + 1
+        self._pending_request_context[request.request_id] = request.workload_class
+        return index
+
+    def _predicted_latency(
+        self,
+        server_id: int,
+        workload_class: WorkloadClass,
+        outstanding_requests: int,
+        total_context_observations: int,
+    ) -> float:
+        """Estimate FIFO latency by treating queued work as the current class."""
+        return (outstanding_requests + 1) * self._optimistic_service_time(
+            server_id, workload_class, total_context_observations
+        )
+
+    def _optimistic_service_time(
+        self,
+        server_id: int,
+        workload_class: WorkloadClass,
+        total_context_observations: int,
+    ) -> float:
+        """Return a positive contextual lower-confidence service-time estimate."""
+        pair = (server_id, workload_class)
+        observation_count = self._observation_counts[pair]
+        mean_service_time = self._estimated_mean_service_times[pair]
+        bonus = self.alpha * sqrt(
+            2.0 * log(total_context_observations) / observation_count
+        )
+        return max(mean_service_time - bonus, self._MINIMUM_SERVICE_TIME)
 
 
 class SlidingWindowUCBPolicy:

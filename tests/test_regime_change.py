@@ -48,10 +48,11 @@ def test_reduced_regime_trials_include_all_policies_and_both_phases() -> None:
         )
 
 
-def test_canonical_experiments_contain_six_policies_and_120_trials() -> None:
+def test_canonical_experiments_contain_seven_policies_and_140_trials() -> None:
     assert "Sliding-Window UCB" in POLICY_NAMES
-    assert len(POLICY_NAMES) == 6
-    assert len(POLICY_NAMES) * 20 == 120
+    assert "Queue-Aware UCB" in POLICY_NAMES
+    assert len(POLICY_NAMES) == 7
+    assert len(POLICY_NAMES) * 20 == 140
 
 
 def test_boundary_arrival_is_classified_as_post_change() -> None:

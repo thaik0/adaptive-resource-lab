@@ -1,44 +1,36 @@
 # Adaptive Resource Lab
 
-Deterministic Python simulator for comparing queue-aware and online-learning
-policies that route requests to capacity-one servers.
+Adaptive Resource Lab is a deterministic Python simulator for studying how
+routing policies choose among compute resources with unknown or changing
+performance. It routes requests to capacity-one servers and compares simple
+load-balancing rules with policies that learn from completed requests.
 
-In the included heavy-load experiments, the queue-aware Least Loaded policy
-beats the service-time learning policies on total latency: learning that a
-server is intrinsically fast can still overload its queue. See the
-[project walkthrough](docs/project_walkthrough.md) for the model, policies,
-and interpretation of the results.
+## Why I built it
 
-## Features
+The question behind the project is simple: how should a scheduler choose
+between resources when it does not know exactly how they will perform and
+conditions can change? A server that looks fastest on its own can still be a
+bad choice if sending more work there creates a long queue.
 
-- Capacity-one, first-come, first-served server queues
-- Exponentially sampled service times, per-request cost, and failures
-- Deterministic request ordering, delayed policy feedback, and seeded trials
-- Random, Round Robin, Least Loaded, epsilon-greedy, UCB, and Sliding-Window
-  UCB policies
-- Stationary and hidden service-time regime-change experiments
-- Streaming metrics, stable CSV schemas, and reproducible plots
-
-## Architecture
+## How it works
 
 ```text
-Request arrivals
-      |
-      v
-Simulator -- refreshes visible ServerState --> RoutingPolicy
-      |                                         |
-      |                                 server index
-      v                                         |
-Server FIFO queue <-----------------------------+
-      |
-      +--> RequestOutcome --> MetricsCollector
-      |
-      +--> delayed completion feedback --> RoutingPolicy.observe()
+Requests
+   |
+   v
+Simulator --> Routing policy --> Servers and FIFO queues
+   |                                      |
+   +----------> Outcomes -----------------+
+                    |
+                    v
+             Metrics and experiments
 ```
 
-`ServerConfig` describes immutable server properties. `Server` owns queue and
-availability state. `Simulator` applies feedback and environment changes in a
-fixed order, while policies see queue state but not hidden service-time means.
+Each server handles one request at a time in first-come, first-served order.
+The simulator samples stochastic service times, costs, and failures. Policies
+can see the current queue state, but learning policies receive a request's
+service-time result only after it completes. Fixed request ordering and seeded
+trials make the comparisons reproducible.
 
 ## Policies implemented
 
@@ -46,42 +38,132 @@ fixed order, while policies see queue state but not hidden service-time means.
 | --- | --- | --- |
 | Random | Choose a uniform server index. | Useful neutral baseline; ignores all state. |
 | Round Robin | Cycle through indexes. | Balances assignments, not load or speed. |
-| Least Loaded | Choose fewest active plus queued requests. | Responds to congestion but ignores speed/cost. |
+| Least Loaded | Choose the fewest active plus queued requests. | Responds to congestion but ignores speed, cost, and reliability. |
 | Epsilon Greedy | Learn mean service time; explore with epsilon = 0.1. | Can overload the fastest-looking server. |
 | UCB | Balance low mean service time against uncertainty. | Queue-blind and slow to forget history. |
-| Sliding-Window UCB | UCB over the last 50 completed outcomes. | Adapts sooner, but with noisier estimates. |
+| Queue-Aware UCB | Estimate service time while accounting for visible outstanding work. | Uses a capacity-one FIFO heuristic. |
+| Sliding-Window UCB | Use UCB over the last 50 completed outcomes. | Adapts sooner, but with noisier estimates. |
+| Contextual Queue-Aware UCB | Estimate queue-adjusted service time by workload class. | Used only for the heterogeneous workload experiment. |
 
-## Experiments and selected results
+## Experiments
 
-Both experiments run 500 deterministic arrivals across 20 trial seeds (`0`
-through `19`), with stochastic service and failure draws controlled by each
-seed.
+The canonical experiments use deterministic arrivals and 20 trial seeds
+(`0` through `19`), with stochastic service and failure draws controlled by
+each seed.
 
-- **Stationary baseline:** server means are 0.8, 1.2, and 1.8. Least Loaded
-  has mean latency **3.431**; Random and Round Robin are around **22**;
-  epsilon-greedy and UCB are **67.551** and **67.858** because queue delay
-  dominates after they favor Server 0.
-- **Regime change:** at time 100.0, Server 0 slows from 0.8 to 1.8 and Server
-  1 speeds up from 1.2 to 0.7 without notifying policies. Least Loaded has
-  post-change mean latency **5.171**. Sliding-Window UCB improves on the
-  historical learning policies, but its **26.875** post-change mean remains
-  above the queue-aware policy for this workload.
+- **Baseline:** three homogeneous servers with fixed mean service times of
+  0.8, 1.2, and 1.8.
+- **Regime change:** the same three servers, with Server 0 slowing and Server
+  1 speeding up at time 100.0 without notifying policies.
+- **Heterogeneous:** balanced, shuffled SMALL / MEDIUM / LARGE requests with
+  class-specific specialist server profiles.
 
 The generated CSVs contain one row per policy/trial plus per-policy means and
 sample standard deviations. Trial-level p95 values are averaged; they are not
-pooled into one percentile. The regime-change results and plots are tracked as
-reference artifacts; baseline output is reproducible locally and ignored by
-Git.
+pooled into one percentile.
 
 ## Install and run
 
-Install the project from the repository root, then run either experiment:
+From the repository root:
 
 ```bash
 python3 -m pip install -e ".[dev]"
+pytest -q
 python3 experiments/run_baseline.py
 python3 experiments/run_regime_change.py
+python3 experiments/run_heterogeneous.py
 ```
+
+### Config-driven runs
+
+Canonical experiment scripts remain convenient entry points. JSON configs make
+it easy to run a selected policy and seed set without editing Python source:
+
+```bash
+arl run configs/heterogeneous.json
+# or
+python -m adaptive_resource_lab run configs/heterogeneous.json
+```
+
+### Parallel config runs
+
+Configured trials are independent, so a run can use multiple processes:
+
+```bash
+arl run configs/heterogeneous.json --workers 4
+```
+
+`--workers 1` is the default. Worker count is an execution choice, not part of
+the JSON schema: it does not change experiment seeds or results. Each process
+runs fresh policy and simulator state for one policy/seed trial; completed
+trials are sorted back into the configuration's policy and seed order before
+aggregation, CSV writing, and plot generation.
+
+For example:
+
+```json
+{
+  "experiment": "heterogeneous",
+  "policies": ["least_loaded", "queue_aware_ucb", "contextual_queue_aware_ucb"],
+  "seeds": [0, 1, 2],
+  "output_dir": "results/config_runs/heterogeneous_demo"
+}
+```
+
+Configs select a canonical experiment, policy subset, seed set, and output
+directory. They do not redefine servers, workloads, or simulator behavior.
+
+### Performance benchmark
+
+The benchmark scales the same heterogeneous simulation across larger request
+counts and different worker counts to measure where multiprocessing starts
+paying off. It uses Contextual Queue-Aware UCB as one representative
+queue-aware learning policy and measures trial execution/collection only, not
+normal aggregation, CSV artifacts, or plots.
+
+```bash
+arl benchmark --preset quick
+arl benchmark --preset full
+# or
+python -m adaptive_resource_lab benchmark --preset quick
+```
+
+`quick` runs 8 trials at 600 and 6,000 requests with 1, 2, and 4 workers.
+`full` runs 20 trials at 600, 6,000, and 60,000 requests with those same
+worker counts and three timing repetitions. The table reports mean and minimum
+runtime, requests/second, speedup (`serial time / parallel time`), and parallel
+efficiency (`speedup / worker count`). Throughput, speedup, and efficiency use
+the minimum of each repetition set to reduce the effect of short system
+interruptions. Measurements overwrite
+`benchmarks/results/benchmark_results.csv`, which is ignored by Git.
+
+Benchmark numbers depend on the machine and current system load; they are
+evidence for future profiling, not universal performance claims.
+
+### Serial profiling
+
+Use the focused profiling command to find where the large serial heterogeneous
+simulation spends its time before making performance changes:
+
+```bash
+arl profile
+# or
+python -m adaptive_resource_lab profile
+```
+
+It profiles 20 deterministic one-worker trials of 60,000 balanced requests
+with Contextual Queue-Aware UCB. The timed region covers task construction,
+serial trial execution, and ordered result collection; it excludes normal
+experiment CSVs, plots, and console formatting. Smaller focused runs are
+available when checking the workflow:
+
+```bash
+arl profile --requests 600 --trials 2
+```
+
+Raw `cProfile` data and a readable `pstats` summary are written to the ignored
+local `profiles/` directory. Profile results are machine-dependent and are
+intended to guide later investigation, not to establish a fixed ranking.
 
 The public package supports direct use as well:
 
@@ -105,28 +187,35 @@ outcomes = simulator.run([Request(request_id=0, arrival_time=0.0)])
 
 ## Tests
 
-```bash
-pytest -q
-```
+The test suite covers domain validation, queues, delayed feedback, policy
+reset and learning behavior, metrics, canonical experiments, CSV schemas,
+plots, config validation, and deterministic config-driven runs.
 
-The tests cover domain validation, queues, delayed feedback, policy reset and
-learning behavior, metrics, regime-change timing, deterministic experiments,
-CSV schemas, and plots.
-
-## Repository structure
+## Project structure
 
 ```text
-src/adaptive_resource_lab/  Simulator, policies, metrics, and experiments
-experiments/                Small runnable entry points
+src/adaptive_resource_lab/  Simulator, policies, metrics, experiments, and CLI
+configs/                    Example JSON run configurations
+experiments/                Canonical runnable entry points
 tests/                      Behavioral and deterministic regression tests
 results/                    Generated plots and CSV artifacts
+benchmarks/results/         Local machine-dependent benchmark CSV (ignored)
+profiles/                   Local machine-dependent cProfile artifacts (ignored)
 docs/project_walkthrough.md Detailed model and results guide
 ```
 
-## Limitations and future extensions
+## Limitations and next steps
 
-The model intentionally has simplified requests, capacity-one FIFO servers,
-synthetic service-time distributions, and queue-blind learning objectives. It
-is not a cloud deployment and does not claim that one policy is universally
-best. A next research step could add capacity greater than one and evaluate an
-objective that balances queue delay, service time, cost, and reliability.
+The model uses capacity-one FIFO servers, synthetic service-time distributions,
+and simplified learning objectives. It is a local simulator, not a cloud
+scheduler. The contextual policy also approximates mixed-class FIFO queues by
+using the current request class for outstanding work.
+
+Process-level parallelism only covers independent trials. It is not distributed
+execution, and very small configurations can be slower with multiple workers
+because process startup has a fixed cost.
+
+## Deeper walkthrough
+
+For the detailed model, policy behavior, and complete experiment discussion,
+see the [project walkthrough](docs/project_walkthrough.md).

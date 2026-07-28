@@ -3,7 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import Enum
 from math import isclose, isfinite
+
+
+class WorkloadClass(Enum):
+    """The three observable request classes used by the heterogeneous scenario."""
+
+    SMALL = "small"
+    MEDIUM = "medium"
+    LARGE = "large"
 
 
 @dataclass
@@ -19,6 +28,7 @@ class Request:
     size: float = 1.0
     priority: int = 0
     sla: float | None = None
+    workload_class: WorkloadClass = WorkloadClass.MEDIUM
 
     def __post_init__(self) -> None:
         if self.request_id < 0:
@@ -31,6 +41,38 @@ class Request:
             raise ValueError("priority must be nonnegative")
         if self.sla is not None and self.sla <= 0:
             raise ValueError("sla must be greater than zero when provided")
+        if not isinstance(self.workload_class, WorkloadClass):
+            raise TypeError("workload_class must be a WorkloadClass")
+
+
+@dataclass(frozen=True)
+class WorkloadServiceProfile:
+    """Immutable mean service times for the three supported workload classes."""
+
+    small: float
+    medium: float
+    large: float
+
+    def __post_init__(self) -> None:
+        for field_name, value in (
+            ("small", self.small),
+            ("medium", self.medium),
+            ("large", self.large),
+        ):
+            if not isfinite(value) or value <= 0:
+                raise ValueError(
+                    f"{field_name} must be finite and greater than zero"
+                )
+
+    def mean_for(self, workload_class: WorkloadClass) -> float:
+        """Return this server's mean service time for ``workload_class``."""
+        if workload_class is WorkloadClass.SMALL:
+            return self.small
+        if workload_class is WorkloadClass.MEDIUM:
+            return self.medium
+        if workload_class is WorkloadClass.LARGE:
+            return self.large
+        raise TypeError("workload_class must be a WorkloadClass")
 
 
 @dataclass(frozen=True)
@@ -42,6 +84,7 @@ class ServerConfig:
     cost_per_request: float
     failure_probability: float
     capacity: int = 1
+    workload_service_profile: WorkloadServiceProfile | None = None
 
     def __post_init__(self) -> None:
         if self.server_id < 0:
@@ -54,6 +97,13 @@ class ServerConfig:
             raise ValueError("failure_probability must be between zero and one inclusive")
         if self.capacity < 1:
             raise ValueError("capacity must be at least one")
+        if (
+            self.workload_service_profile is not None
+            and not isinstance(self.workload_service_profile, WorkloadServiceProfile)
+        ):
+            raise TypeError(
+                "workload_service_profile must be a WorkloadServiceProfile or None"
+            )
 
 
 @dataclass(frozen=True)

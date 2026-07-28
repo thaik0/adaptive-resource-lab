@@ -145,8 +145,18 @@ class Simulator:
             raise ValueError("simulator requires unique server IDs")
 
     def _validate_service_time_changes(self) -> None:
-        """Validate the fixed schedule while preserving equal-time order."""
+        """Validate the fixed schedule while preserving equal-time order.
+
+        A scalar ``ServiceTimeChange`` has no unambiguous interpretation for a
+        server whose hidden behavior is defined by three workload-specific
+        means, so that combination is deliberately unsupported.
+        """
         server_ids = {server.config.server_id for server in self.servers}
+        profile_server_ids = {
+            server.config.server_id
+            for server in self.servers
+            if server.config.workload_service_profile is not None
+        }
         previous_time = -1.0
         for index, change in enumerate(self._service_time_changes):
             if not isinstance(change, ServiceTimeChange):
@@ -157,6 +167,11 @@ class Simulator:
                 raise ValueError(
                     "service-time change references unknown server ID "
                     f"{change.server_id}"
+                )
+            if change.server_id in profile_server_ids:
+                raise ValueError(
+                    "service-time changes cannot be combined with "
+                    "workload-service profiles"
                 )
             if change.time < previous_time:
                 raise ValueError(

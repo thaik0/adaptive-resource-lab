@@ -1,10 +1,15 @@
 import random
+from math import log, sqrt
+from types import SimpleNamespace
 
 import pytest
 
 from adaptive_resource_lab import (
+    ContextualQueueAwareUCBPolicy,
     EpsilonGreedyPolicy,
     LeastLoadedPolicy,
+    MetricsCollector,
+    QueueAwareUCBPolicy,
     RandomPolicy,
     Request,
     RequestOutcome,
@@ -12,7 +17,9 @@ from adaptive_resource_lab import (
     Server,
     ServerConfig,
     SlidingWindowUCBPolicy,
+    Simulator,
     UCBPolicy,
+    WorkloadClass,
 )
 
 
@@ -34,12 +41,13 @@ def make_outcome(
     server_id: int,
     service_time: float,
     *,
+    request_id: int = 0,
     succeeded: bool = True,
     start_time: float = 0.0,
     queue_delay: float = 0.0,
 ) -> RequestOutcome:
     return RequestOutcome(
-        request_id=0,
+        request_id=request_id,
         server_id=server_id,
         start_time=start_time,
         completion_time=start_time + service_time,
@@ -485,6 +493,745 @@ def test_ucb_is_rng_independent_and_reset_restores_cold_start_order() -> None:
     )
 
     assert (first, second, reset_first) == (0, 1, 0)
+
+
+@pytest.mark.parametrize("alpha", (-0.1, float("inf"), float("-inf"), float("nan")))
+def test_queue_aware_ucb_rejects_negative_or_nonfinite_alpha(alpha: float) -> None:
+    with pytest.raises(ValueError, match="alpha"):
+        QueueAwareUCBPolicy(alpha=alpha)
+
+
+def test_queue_aware_ucb_accepts_default_and_zero_alpha() -> None:
+    assert QueueAwareUCBPolicy().alpha == 1.0
+    assert QueueAwareUCBPolicy(alpha=0.0).alpha == 0.0
+
+
+def test_queue_aware_ucb_rejects_an_empty_server_collection() -> None:
+    with pytest.raises(ValueError, match="empty server collection"):
+        QueueAwareUCBPolicy().select_server(
+            Request(request_id=0, arrival_time=0.0), [], random.Random(0)
+        )
+
+
+def test_queue_aware_ucb_cold_start_and_unobserved_feedback_are_deterministic() -> None:
+    policy = QueueAwareUCBPolicy()
+    servers = [
+        Server(ServerConfig(20, 1.0, 0.0, 0.0)),
+        Server(ServerConfig(10, 1.0, 0.0, 0.0)),
+        Server(ServerConfig(30, 1.0, 0.0, 0.0)),
+    ]
+    request = Request(request_id=0, arrival_time=0.0)
+
+    assert [
+        policy.select_server(request, servers, ForbiddenRng())  # type: ignore[arg-type]
+        for _ in servers
+    ] == [0, 1, 2]
+    policy.observe(make_outcome(20, 1.0))
+
+    # Servers without a completed observation remain eligible without reading
+    # their hidden configurations; lowest selection count breaks their tie.
+    assert policy.select_server(request, servers, ForbiddenRng()) == 1  # type: ignore[arg-type]
+    assert policy.selection_counts == {20: 1, 10: 2, 30: 1}
+    assert policy.observation_counts == {20: 1}
+
+
+def test_queue_aware_ucb_learns_service_time_only_and_copies_statistics() -> None:
+    policy = QueueAwareUCBPolicy()
+    servers = make_servers(2)
+    request = Request(request_id=0, arrival_time=0.0)
+    policy.select_server(request, servers, ForbiddenRng())  # type: ignore[arg-type]
+    policy.select_server(request, servers, ForbiddenRng())  # type: ignore[arg-type]
+
+    policy.observe(make_outcome(0, 1.0, queue_delay=50.0))
+    policy.observe(make_outcome(0, 3.0, succeeded=False, start_time=20.0))
+    policy.observe(make_outcome(1, 5.0, queue_delay=0.25))
+    selection_counts = policy.selection_counts
+    observation_counts = policy.observation_counts
+    estimates = policy.estimated_mean_service_times
+    selection_counts[0] = 100
+    observation_counts[0] = 100
+    estimates[0] = 100.0
+
+    assert policy.selection_counts == {0: 1, 1: 1}
+    assert policy.observation_counts == {0: 2, 1: 1}
+    assert policy.estimated_mean_service_times == {0: 2.0, 1: 5.0}
+
+    policy.reset()
+
+    assert policy.observation_counts == {}
+    assert policy.selection_counts == {}
+    assert policy.estimated_mean_service_times == {}
+    assert policy.select_server(request, servers, ForbiddenRng()) == 0  # type: ignore[arg-type]
+
+
+def _warm_queue_aware_policy(
+    policy: QueueAwareUCBPolicy,
+    servers: list[Server],
+    observations: tuple[tuple[int, float], ...],
+) -> None:
+    """Complete the same controlled cold start for queue-aware policy tests."""
+    request = Request(request_id=0, arrival_time=0.0)
+    for _ in servers:
+        policy.select_server(request, servers, ForbiddenRng())  # type: ignore[arg-type]
+    for server_id, service_time in observations:
+        policy.observe(make_outcome(server_id, service_time))
+
+
+def test_queue_aware_ucb_prefers_a_slower_idle_server_over_a_fast_busy_one() -> None:
+    policy = QueueAwareUCBPolicy(alpha=0.0)
+    servers = make_servers(2)
+    _warm_queue_aware_policy(policy, servers, ((0, 0.8), (1, 1.2)))
+    servers[0].state.active_requests = 1
+    servers[0].state.queued_requests = 4
+
+    assert policy.select_server(Request(0, 0.0), servers, ForbiddenRng()) == 1  # type: ignore[arg-type]
+
+
+def test_queue_aware_ucb_uses_learned_speed_load_and_sequence_ties() -> None:
+    faster_policy = QueueAwareUCBPolicy(alpha=0.0)
+    faster_servers = make_servers(2)
+    _warm_queue_aware_policy(faster_policy, faster_servers, ((0, 0.8), (1, 1.2)))
+    assert faster_policy.select_server(Request(0, 0.0), faster_servers, ForbiddenRng()) == 0  # type: ignore[arg-type]
+
+    lighter_policy = QueueAwareUCBPolicy(alpha=0.0)
+    lighter_servers = make_servers(2)
+    _warm_queue_aware_policy(lighter_policy, lighter_servers, ((0, 1.0), (1, 1.0)))
+    lighter_servers[0].state.active_requests = 1
+    lighter_servers[0].state.queued_requests = 1
+    assert lighter_policy.select_server(Request(0, 0.0), lighter_servers, ForbiddenRng()) == 1  # type: ignore[arg-type]
+
+    tie_policy = QueueAwareUCBPolicy(alpha=0.0)
+    tie_servers = make_servers(2)
+    _warm_queue_aware_policy(tie_policy, tie_servers, ((0, 1.0), (1, 1.0)))
+    assert tie_policy.select_server(Request(0, 0.0), tie_servers, ForbiddenRng()) == 0  # type: ignore[arg-type]
+
+
+def test_queue_aware_ucb_uncertainty_can_outweigh_a_slightly_worse_mean() -> None:
+    policy = QueueAwareUCBPolicy(alpha=0.2)
+    servers = make_servers(2)
+    _warm_queue_aware_policy(
+        policy,
+        servers,
+        ((0, 1.0),) * 10 + ((1, 1.2),),
+    )
+
+    assert policy.select_server(Request(0, 0.0), servers, ForbiddenRng()) == 1  # type: ignore[arg-type]
+
+
+def test_queue_aware_ucb_clamps_negative_optimistic_service_time() -> None:
+    policy = QueueAwareUCBPolicy(alpha=1.0)
+    servers = make_servers(2)
+    _warm_queue_aware_policy(policy, servers, ((0, 0.001), (1, 0.001)))
+
+    assert policy._optimistic_service_time(0, 2) == pytest.approx(1e-9)
+
+
+def test_queue_aware_ucb_needs_only_server_id_and_observable_queue_state() -> None:
+    policy = QueueAwareUCBPolicy(alpha=0.0)
+    servers = [
+        SimpleNamespace(
+            config=SimpleNamespace(server_id=20),
+            state=SimpleNamespace(total_requests_in_system=5),
+        ),
+        SimpleNamespace(
+            config=SimpleNamespace(server_id=10),
+            state=SimpleNamespace(total_requests_in_system=0),
+        ),
+    ]
+    request = Request(0, 0.0)
+    for _ in servers:
+        policy.select_server(request, servers, ForbiddenRng())  # type: ignore[arg-type]
+    policy.observe(make_outcome(20, 0.8))
+    policy.observe(make_outcome(10, 1.2))
+
+    assert policy.select_server(request, servers, ForbiddenRng()) == 1  # type: ignore[arg-type]
+    servers[0].state.total_requests_in_system = 0
+    servers[1].state.total_requests_in_system = 5
+    assert policy.select_server(request, servers, ForbiddenRng()) == 0  # type: ignore[arg-type]
+
+
+class RecordingQueueAwareUCBPolicy(QueueAwareUCBPolicy):
+    """Record feedback and visible queue state around real simulator decisions."""
+
+    def __init__(self, alpha: float = 1.0) -> None:
+        super().__init__(alpha=alpha)
+        self.observations_before_selection: list[dict[int, int]] = []
+        self.loads_before_selection: list[tuple[int, ...]] = []
+
+    def select_server(
+        self,
+        request: Request,
+        servers: list[Server],
+        rng: random.Random,
+    ) -> int:
+        self.observations_before_selection.append(self.observation_counts)
+        self.loads_before_selection.append(
+            tuple(server.state.total_requests_in_system for server in servers)
+        )
+        return super().select_server(request, servers, rng)
+
+
+def test_queue_aware_ucb_receives_delayed_feedback_and_visible_queues_from_simulator() -> None:
+    seed = 36
+    expected_rng = random.Random(seed)
+    first_service_time = expected_rng.expovariate(1.0)
+    expected_rng.random()
+    policy = RecordingQueueAwareUCBPolicy(alpha=0.0)
+    configs = [
+        ServerConfig(0, 1.0, 0.5, 0.0),
+        ServerConfig(1, 100.0, 0.5, 0.0),
+    ]
+    requests = [
+        Request(request_id=0, arrival_time=0.0),
+        Request(request_id=1, arrival_time=0.0),
+        Request(request_id=2, arrival_time=first_service_time),
+    ]
+
+    outcomes = Simulator(configs, policy, seed=seed).run(requests)
+
+    assert [outcome.request_id for outcome in outcomes] == [0, 1, 2]
+    assert [outcome.server_id for outcome in outcomes] == [0, 1, 1]
+    assert policy.observations_before_selection == [{}, {}, {0: 1}]
+    assert policy.loads_before_selection == [(0, 0), (1, 0), (0, 1)]
+    assert policy.selection_counts == {0: 1, 1: 2}
+    assert policy.observation_counts == {0: 1, 1: 2}
+
+
+def _contextual_request(request_id: int, workload_class: WorkloadClass) -> Request:
+    """Build a request with an explicit categorical workload context."""
+    return Request(
+        request_id=request_id,
+        arrival_time=0.0,
+        workload_class=workload_class,
+    )
+
+
+def _warm_contextual_policy(
+    policy: ContextualQueueAwareUCBPolicy,
+    servers: list[Server],
+    workload_class: WorkloadClass,
+    service_times: tuple[float, ...],
+    *,
+    request_id_start: int,
+) -> None:
+    """Complete one sequence-ordered contextual cold start with known samples."""
+    assert len(service_times) == len(servers)
+    for index, service_time in enumerate(service_times):
+        request_id = request_id_start + index
+        assert policy.select_server(
+            _contextual_request(request_id, workload_class),
+            servers,
+            ForbiddenRng(),  # type: ignore[arg-type]
+        ) == index
+        policy.observe(
+            make_outcome(
+                servers[index].config.server_id,
+                service_time,
+                request_id=request_id,
+            )
+        )
+
+
+def _reference_contextual_selection(
+    policy: ContextualQueueAwareUCBPolicy,
+    request: Request,
+    servers: list[Server],
+) -> int:
+    """Return the original normal-path contextual scoring result for tests."""
+    workload_class = request.workload_class
+    total_context_observations = sum(
+        policy._observation_counts[(server.config.server_id, workload_class)]
+        for server in servers
+    )
+
+    def predicted_latency(index: int) -> float:
+        server = servers[index]
+        pair = (server.config.server_id, workload_class)
+        observation_count = policy._observation_counts[pair]
+        mean_service_time = policy._estimated_mean_service_times[pair]
+        bonus = policy.alpha * sqrt(
+            2.0 * log(total_context_observations) / observation_count
+        )
+        optimistic_service_time = max(
+            mean_service_time - bonus,
+            policy._MINIMUM_SERVICE_TIME,
+        )
+        return (server.state.total_requests_in_system + 1) * optimistic_service_time
+
+    return min(
+        range(len(servers)),
+        key=lambda index: (predicted_latency(index), index),
+    )
+
+
+@pytest.mark.parametrize("alpha", (-0.1, float("inf"), float("-inf"), float("nan")))
+def test_contextual_queue_aware_ucb_rejects_negative_or_nonfinite_alpha(
+    alpha: float,
+) -> None:
+    with pytest.raises(ValueError, match="alpha"):
+        ContextualQueueAwareUCBPolicy(alpha=alpha)
+
+
+def test_contextual_queue_aware_ucb_accepts_default_and_zero_alpha() -> None:
+    assert ContextualQueueAwareUCBPolicy().alpha == 1.0
+    assert ContextualQueueAwareUCBPolicy(alpha=0.0).alpha == 0.0
+
+
+def test_contextual_queue_aware_ucb_rejects_an_empty_server_collection() -> None:
+    with pytest.raises(ValueError, match="empty server collection"):
+        ContextualQueueAwareUCBPolicy().select_server(
+            _contextual_request(0, WorkloadClass.SMALL), [], random.Random(0)
+        )
+
+
+def test_contextual_queue_aware_ucb_cold_starts_independently_by_workload_class() -> None:
+    policy = ContextualQueueAwareUCBPolicy()
+    servers = make_servers(3)
+
+    small_selections = [
+        policy.select_server(
+            _contextual_request(request_id, WorkloadClass.SMALL),
+            servers,
+            ForbiddenRng(),  # type: ignore[arg-type]
+        )
+        for request_id in range(3)
+    ]
+    for request_id, server_id in enumerate(range(3)):
+        policy.observe(make_outcome(server_id, 1.0, request_id=request_id))
+
+    medium_selections = [
+        policy.select_server(
+            _contextual_request(request_id, WorkloadClass.MEDIUM),
+            servers,
+            ForbiddenRng(),  # type: ignore[arg-type]
+        )
+        for request_id in range(3, 6)
+    ]
+    large_selections = [
+        policy.select_server(
+            _contextual_request(request_id, WorkloadClass.LARGE),
+            servers,
+            ForbiddenRng(),  # type: ignore[arg-type]
+        )
+        for request_id in range(6, 9)
+    ]
+
+    assert small_selections == [0, 1, 2]
+    assert medium_selections == [0, 1, 2]
+    assert large_selections == [0, 1, 2]
+    assert policy.observation_counts == {
+        (0, WorkloadClass.SMALL): 1,
+        (1, WorkloadClass.SMALL): 1,
+        (2, WorkloadClass.SMALL): 1,
+    }
+    assert policy.selection_counts == {
+        (server_id, workload_class): 1
+        for workload_class in WorkloadClass
+        for server_id in range(3)
+    }
+    assert policy.pending_request_contexts == {
+        3: WorkloadClass.MEDIUM,
+        4: WorkloadClass.MEDIUM,
+        5: WorkloadClass.MEDIUM,
+        6: WorkloadClass.LARGE,
+        7: WorkloadClass.LARGE,
+        8: WorkloadClass.LARGE,
+    }
+
+
+def test_contextual_queue_aware_ucb_uses_deterministic_pending_feedback_fallback() -> None:
+    policy = ContextualQueueAwareUCBPolicy()
+    servers = make_servers(3)
+
+    selections = [
+        policy.select_server(
+            _contextual_request(request_id, WorkloadClass.SMALL),
+            servers,
+            ForbiddenRng(),  # type: ignore[arg-type]
+        )
+        for request_id in range(5)
+    ]
+
+    assert selections == [0, 1, 2, 0, 1]
+    assert policy.selection_counts == {
+        (0, WorkloadClass.SMALL): 2,
+        (1, WorkloadClass.SMALL): 2,
+        (2, WorkloadClass.SMALL): 1,
+    }
+    assert policy.observation_counts == {}
+
+
+def test_contextual_queue_aware_ucb_saves_and_clears_pending_request_contexts() -> None:
+    policy = ContextualQueueAwareUCBPolicy(alpha=0.5)
+    servers = make_servers(2)
+    request = _contextual_request(11, WorkloadClass.LARGE)
+
+    assert policy.select_server(request, servers, ForbiddenRng()) == 0  # type: ignore[arg-type]
+    assert policy.pending_request_contexts == {11: WorkloadClass.LARGE}
+    with pytest.raises(ValueError, match="duplicate pending request ID"):
+        policy.select_server(request, servers, ForbiddenRng())  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="unknown request ID"):
+        policy.observe(make_outcome(0, 1.0, request_id=12))
+
+    policy.observe(make_outcome(0, 2.0, request_id=11))
+    assert policy.pending_request_contexts == {}
+    assert policy.observation_counts == {(0, WorkloadClass.LARGE): 1}
+
+    policy.reset()
+
+    assert policy.alpha == 0.5
+    assert policy.pending_request_contexts == {}
+    assert policy.selection_counts == {}
+    assert policy.observation_counts == {}
+    assert policy.estimated_mean_service_times == {}
+    assert policy.select_server(
+        _contextual_request(13, WorkloadClass.LARGE),
+        servers,
+        ForbiddenRng(),  # type: ignore[arg-type]
+    ) == 0
+
+
+def test_contextual_queue_aware_ucb_updates_independent_running_means() -> None:
+    policy = ContextualQueueAwareUCBPolicy(alpha=0.0)
+    servers = make_servers(3)
+    _warm_contextual_policy(
+        policy,
+        servers,
+        WorkloadClass.SMALL,
+        (1.0, 5.0, 6.0),
+        request_id_start=0,
+    )
+    assert policy.select_server(
+        _contextual_request(3, WorkloadClass.SMALL),
+        servers,
+        ForbiddenRng(),  # type: ignore[arg-type]
+    ) == 0
+    policy.observe(
+        make_outcome(
+            0,
+            3.0,
+            request_id=3,
+            succeeded=False,
+            start_time=20.0,
+            queue_delay=50.0,
+        )
+    )
+    assert policy.select_server(
+        _contextual_request(4, WorkloadClass.LARGE),
+        servers,
+        ForbiddenRng(),  # type: ignore[arg-type]
+    ) == 0
+    policy.observe(make_outcome(0, 9.0, request_id=4, queue_delay=100.0))
+    assert policy.select_server(
+        _contextual_request(5, WorkloadClass.MEDIUM),
+        servers,
+        ForbiddenRng(),  # type: ignore[arg-type]
+    ) == 0
+    policy.observe(make_outcome(0, 4.0, request_id=5, start_time=5.0))
+
+    selection_counts = policy.selection_counts
+    observation_counts = policy.observation_counts
+    estimates = policy.estimated_mean_service_times
+    selection_counts[(0, WorkloadClass.SMALL)] = 100
+    observation_counts[(0, WorkloadClass.SMALL)] = 100
+    estimates[(0, WorkloadClass.SMALL)] = 100.0
+
+    assert policy.selection_counts[(0, WorkloadClass.SMALL)] == 2
+    assert policy.observation_counts == {
+        (0, WorkloadClass.SMALL): 2,
+        (1, WorkloadClass.SMALL): 1,
+        (2, WorkloadClass.SMALL): 1,
+        (0, WorkloadClass.LARGE): 1,
+        (0, WorkloadClass.MEDIUM): 1,
+    }
+    assert policy.estimated_mean_service_times == {
+        (0, WorkloadClass.SMALL): 2.0,
+        (1, WorkloadClass.SMALL): 5.0,
+        (2, WorkloadClass.SMALL): 6.0,
+        (0, WorkloadClass.LARGE): 9.0,
+        (0, WorkloadClass.MEDIUM): 4.0,
+    }
+
+
+def test_contextual_queue_aware_ucb_uses_the_current_context_for_ucb_scores() -> None:
+    policy = ContextualQueueAwareUCBPolicy(alpha=0.0)
+    servers = make_servers(3)
+    _warm_contextual_policy(
+        policy,
+        servers,
+        WorkloadClass.SMALL,
+        (1.0, 2.0, 3.0),
+        request_id_start=0,
+    )
+    _warm_contextual_policy(
+        policy,
+        servers,
+        WorkloadClass.LARGE,
+        (3.0, 2.0, 1.0),
+        request_id_start=10,
+    )
+
+    assert policy.select_server(
+        _contextual_request(20, WorkloadClass.SMALL),
+        servers,
+        ForbiddenRng(),  # type: ignore[arg-type]
+    ) == 0
+    assert policy.select_server(
+        _contextual_request(21, WorkloadClass.LARGE),
+        servers,
+        ForbiddenRng(),  # type: ignore[arg-type]
+    ) == 2
+
+
+def test_contextual_queue_aware_ucb_uncertainty_uses_only_current_context() -> None:
+    policy = ContextualQueueAwareUCBPolicy(alpha=0.6)
+    servers = make_servers(3)
+    _warm_contextual_policy(
+        policy,
+        servers,
+        WorkloadClass.SMALL,
+        (1.0, 1.8, 20.0),
+        request_id_start=0,
+    )
+    servers[1].state.queued_requests = 100
+    servers[2].state.queued_requests = 100
+    for request_id in range(3, 12):
+        assert policy.select_server(
+            _contextual_request(request_id, WorkloadClass.SMALL),
+            servers,
+            ForbiddenRng(),  # type: ignore[arg-type]
+        ) == 0
+        policy.observe(make_outcome(0, 1.0, request_id=request_id))
+    servers[1].state.queued_requests = 0
+    servers[2].state.queued_requests = 0
+
+    total_small_observations = sum(
+        policy.observation_counts[(server_id, WorkloadClass.SMALL)]
+        for server_id in range(3)
+    )
+    optimistic_before = policy._optimistic_service_time(
+        1, WorkloadClass.SMALL, total_small_observations
+    )
+    _warm_contextual_policy(
+        policy,
+        servers,
+        WorkloadClass.LARGE,
+        (4.0, 4.0, 4.0),
+        request_id_start=20,
+    )
+    optimistic_after = policy._optimistic_service_time(
+        1, WorkloadClass.SMALL, total_small_observations
+    )
+
+    assert optimistic_before == optimistic_after
+    assert policy.select_server(
+        _contextual_request(30, WorkloadClass.SMALL),
+        servers,
+        ForbiddenRng(),  # type: ignore[arg-type]
+    ) == 1
+
+
+def test_contextual_queue_aware_ucb_uses_contextual_speed_and_visible_queue_load() -> None:
+    specialist_policy = ContextualQueueAwareUCBPolicy(alpha=0.0)
+    specialist_servers = make_servers(2)
+    _warm_contextual_policy(
+        specialist_policy,
+        specialist_servers,
+        WorkloadClass.LARGE,
+        (0.8, 1.2),
+        request_id_start=0,
+    )
+    assert specialist_policy.select_server(
+        _contextual_request(2, WorkloadClass.LARGE),
+        specialist_servers,
+        ForbiddenRng(),  # type: ignore[arg-type]
+    ) == 0
+    specialist_servers[0].state.active_requests = 1
+    specialist_servers[0].state.queued_requests = 4
+    assert specialist_policy.select_server(
+        _contextual_request(3, WorkloadClass.LARGE),
+        specialist_servers,
+        ForbiddenRng(),  # type: ignore[arg-type]
+    ) == 1
+
+    equal_policy = ContextualQueueAwareUCBPolicy(alpha=0.0)
+    equal_servers = make_servers(2)
+    _warm_contextual_policy(
+        equal_policy,
+        equal_servers,
+        WorkloadClass.SMALL,
+        (1.0, 1.0),
+        request_id_start=10,
+    )
+    assert equal_policy.select_server(
+        _contextual_request(12, WorkloadClass.SMALL),
+        equal_servers,
+        ForbiddenRng(),  # type: ignore[arg-type]
+    ) == 0
+    equal_servers[0].state.active_requests = 1
+    assert equal_policy.select_server(
+        _contextual_request(13, WorkloadClass.SMALL),
+        equal_servers,
+        ForbiddenRng(),  # type: ignore[arg-type]
+    ) == 1
+
+
+def test_contextual_queue_aware_ucb_breaks_exact_score_ties_by_server_sequence() -> None:
+    policy = ContextualQueueAwareUCBPolicy(alpha=0.0)
+    servers = make_servers(3)
+    _warm_contextual_policy(
+        policy,
+        servers,
+        WorkloadClass.SMALL,
+        (1.0, 1.0, 2.0),
+        request_id_start=0,
+    )
+
+    assert policy.select_server(
+        _contextual_request(3, WorkloadClass.SMALL),
+        servers,
+        ForbiddenRng(),  # type: ignore[arg-type]
+    ) == 0
+
+
+@pytest.mark.parametrize(
+    ("workload_class", "alpha", "counts", "means", "loads"),
+    (
+        (WorkloadClass.SMALL, 0.0, (1, 1, 1), (1.0, 2.0, 3.0), (0, 0, 0)),
+        (WorkloadClass.MEDIUM, 1.0, (4, 1, 2), (2.0, 3.0, 1.5), (0, 3, 1)),
+        (WorkloadClass.LARGE, 1.0, (2, 6, 3), (1.0, 1.0, 4.0), (2, 0, 1)),
+        (WorkloadClass.LARGE, 0.0, (3, 3, 3), (1.0, 1.0, 5.0), (0, 0, 0)),
+    ),
+)
+def test_contextual_queue_aware_ucb_matches_reference_normal_path_selection(
+    workload_class: WorkloadClass,
+    alpha: float,
+    counts: tuple[int, int, int],
+    means: tuple[float, float, float],
+    loads: tuple[int, int, int],
+) -> None:
+    policy = ContextualQueueAwareUCBPolicy(alpha=alpha)
+    servers = make_servers(3)
+    request = _contextual_request(100, workload_class)
+
+    for index, server in enumerate(servers):
+        pair = (server.config.server_id, workload_class)
+        policy._selection_counts[pair] = 1
+        policy._observation_counts[pair] = counts[index]
+        policy._estimated_mean_service_times[pair] = means[index]
+        server.state.queued_requests = loads[index]
+
+    expected_index = _reference_contextual_selection(policy, request, servers)
+
+    assert policy.select_server(request, servers, ForbiddenRng()) == expected_index  # type: ignore[arg-type]
+    assert policy.selection_counts[
+        (servers[expected_index].config.server_id, workload_class)
+    ] == 2
+    assert policy.pending_request_contexts == {100: workload_class}
+
+
+def test_contextual_queue_aware_ucb_needs_only_server_id_and_visible_queue_state() -> None:
+    policy = ContextualQueueAwareUCBPolicy(alpha=0.0)
+    servers = [
+        SimpleNamespace(
+            config=SimpleNamespace(server_id=20),
+            state=SimpleNamespace(total_requests_in_system=5),
+        ),
+        SimpleNamespace(
+            config=SimpleNamespace(server_id=10),
+            state=SimpleNamespace(total_requests_in_system=0),
+        ),
+    ]
+    for request_id in range(2):
+        assert policy.select_server(
+            _contextual_request(request_id, WorkloadClass.SMALL),
+            servers,
+            ForbiddenRng(),  # type: ignore[arg-type]
+        ) == request_id
+        policy.observe(
+            make_outcome(
+                servers[request_id].config.server_id,
+                (0.8, 1.2)[request_id],
+                request_id=request_id,
+            )
+        )
+
+    assert policy.select_server(
+        _contextual_request(2, WorkloadClass.SMALL),
+        servers,
+        ForbiddenRng(),  # type: ignore[arg-type]
+    ) == 1
+    servers[0].state.total_requests_in_system = 0
+    servers[1].state.total_requests_in_system = 5
+    assert policy.select_server(
+        _contextual_request(3, WorkloadClass.SMALL),
+        servers,
+        ForbiddenRng(),  # type: ignore[arg-type]
+    ) == 0
+
+
+class RecordingContextualQueueAwareUCBPolicy(ContextualQueueAwareUCBPolicy):
+    """Expose completion feedback visible at real contextual decisions."""
+
+    def __init__(self, alpha: float = 1.0) -> None:
+        super().__init__(alpha=alpha)
+        self.observations_before_selection: list[
+            dict[tuple[int, WorkloadClass], int]
+        ] = []
+
+    def select_server(
+        self,
+        request: Request,
+        servers: list[Server],
+        rng: random.Random,
+    ) -> int:
+        self.observations_before_selection.append(self.observation_counts)
+        return super().select_server(request, servers, rng)
+
+
+def test_contextual_queue_aware_ucb_integrates_delayed_feedback_with_simulator() -> None:
+    seed = 36
+    expected_rng = random.Random(seed)
+    first_service_time = expected_rng.expovariate(1.0)
+    expected_rng.random()
+    policy = RecordingContextualQueueAwareUCBPolicy(alpha=0.0)
+    configs = [
+        ServerConfig(0, 1.0, 0.5, 0.0),
+        ServerConfig(1, 100.0, 0.5, 0.0),
+    ]
+    requests = [
+        _contextual_request(0, WorkloadClass.SMALL),
+        _contextual_request(1, WorkloadClass.SMALL),
+        Request(
+            request_id=2,
+            arrival_time=first_service_time,
+            workload_class=WorkloadClass.LARGE,
+        ),
+    ]
+
+    collector = MetricsCollector()
+    outcomes = Simulator(configs, policy, seed=seed).run(
+        requests, metrics_collector=collector
+    )
+    repeated_policy = ContextualQueueAwareUCBPolicy(alpha=0.0)
+    repeated_outcomes = Simulator(configs, repeated_policy, seed=seed).run(requests)
+
+    assert [outcome.request_id for outcome in outcomes] == [0, 1, 2]
+    assert [outcome.server_id for outcome in outcomes] == [0, 1, 0]
+    assert policy.observations_before_selection == [
+        {},
+        {},
+        {(0, WorkloadClass.SMALL): 1},
+    ]
+    assert policy.observation_counts == {
+        (0, WorkloadClass.SMALL): 1,
+        (1, WorkloadClass.SMALL): 1,
+        (0, WorkloadClass.LARGE): 1,
+    }
+    assert policy.pending_request_contexts == {}
+    assert collector.summary().total_requests == 3
+    assert outcomes == repeated_outcomes
+    assert policy.observation_counts == repeated_policy.observation_counts
 
 
 @pytest.mark.parametrize("alpha", (-0.1, float("inf"), float("-inf"), float("nan")))

@@ -3,6 +3,12 @@ __pycache__/
 *.py[codz]
 *$py.class
 
+# Machine-dependent local benchmark measurements
+benchmarks/results/
+
+# Machine-dependent local profiling artifacts
+profiles/
+
 # C extensions
 *.so
 
@@ -205,6 +211,7 @@ tempCodeRunnerFile.py
 
 # Generated baseline experiment outputs
 results/baseline/
+results/config_runs/
 
 # Ruff stuff:
 .ruff_cache/
