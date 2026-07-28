@@ -1,4 +1,6 @@
 # Adaptive Resource Lab
+Please be aware that this readme is outdated because I started a second phase
+of this project. I will update it soon.
 
 Adaptive Resource Lab is a deterministic Python simulator for studying how
 routing policies choose among compute resources with unknown or changing
