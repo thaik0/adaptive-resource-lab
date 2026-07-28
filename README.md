@@ -140,6 +140,31 @@ interruptions. Measurements overwrite
 Benchmark numbers depend on the machine and current system load; they are
 evidence for future profiling, not universal performance claims.
 
+### Serial profiling
+
+Use the focused profiling command to find where the large serial heterogeneous
+simulation spends its time before making performance changes:
+
+```bash
+arl profile
+# or
+python -m adaptive_resource_lab profile
+```
+
+It profiles 20 deterministic one-worker trials of 60,000 balanced requests
+with Contextual Queue-Aware UCB. The timed region covers task construction,
+serial trial execution, and ordered result collection; it excludes normal
+experiment CSVs, plots, and console formatting. Smaller focused runs are
+available when checking the workflow:
+
+```bash
+arl profile --requests 600 --trials 2
+```
+
+Raw `cProfile` data and a readable `pstats` summary are written to the ignored
+local `profiles/` directory. Profile results are machine-dependent and are
+intended to guide later investigation, not to establish a fixed ranking.
+
 The public package supports direct use as well:
 
 ```python
@@ -175,6 +200,7 @@ experiments/                Canonical runnable entry points
 tests/                      Behavioral and deterministic regression tests
 results/                    Generated plots and CSV artifacts
 benchmarks/results/         Local machine-dependent benchmark CSV (ignored)
+profiles/                   Local machine-dependent cProfile artifacts (ignored)
 docs/project_walkthrough.md Detailed model and results guide
 ```
 

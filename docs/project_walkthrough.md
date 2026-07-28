@@ -125,6 +125,35 @@ process startup and coordination, and any remaining serial work still limits
 the end-to-end result. Benchmark numbers depend on the current machine and
 system load, so they guide profiling rather than establish a universal claim.
 
+### Benchmarking versus profiling
+
+Benchmarking asks, **"How fast is the system?"** The benchmark command compares
+elapsed time, throughput, speedup, and efficiency across fixed workload sizes
+and worker counts. It established that the larger workload has enough work to
+make parallel execution worthwhile.
+
+Profiling asks, **"Where is the time going?"** After identifying the meaningful
+large serial workload, `arl profile` runs its deterministic 60,000-request,
+20-trial heterogeneous workload with one worker under Python's standard
+library `cProfile`. It uses the same task construction and serial executor as
+the benchmark, then writes raw data and a readable summary to ignored local
+`profiles/` artifacts. This sequence matters: benchmarking identifies a useful
+scale, and profiling identifies the code paths worth investigating at that
+scale before any performance changes are made.
+
+The report uses three intuitive measures:
+
+- **Self (or total) time** is time spent inside a function itself.
+- **Cumulative time** is time spent in that function plus the functions it
+  calls.
+- **Call count** is how often a function runs; a very high count can matter
+  even when each individual call is short.
+
+The raw table keeps standard-library functions visible because they can be
+meaningful, while the project-focused table makes it easy to inspect only
+`adaptive_resource_lab` code. A high call count is an observation, not by
+itself a reason to optimize.
+
 ## End-to-end workflow
 
 1. Receives the request at its `arrival_time`.

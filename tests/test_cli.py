@@ -75,6 +75,40 @@ def test_benchmark_command_forwards_the_selected_preset(
     assert captured_presets == ["quick"]
 
 
+def test_profile_command_forwards_the_focused_workload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_arguments: list[tuple[int, int]] = []
+
+    def fake_profile(*, request_count: int, trial_count: int) -> object:
+        captured_arguments.append((request_count, trial_count))
+        return object()
+
+    monkeypatch.setattr(cli, "run_profile", fake_profile)
+
+    assert cli.main(["profile", "--requests", "12", "--trials", "2"]) == 0
+    assert cli.main(["profile"]) == 0
+    assert captured_arguments == [(12, 2), (60_000, 20)]
+
+
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        (["profile", "--requests", "0"], "at least 1"),
+        (["profile", "--requests", "13"], "divisible by three"),
+        (["profile", "--trials", "0"], "at least 1"),
+    ],
+)
+def test_invalid_profile_inputs_exit_with_a_readable_parser_error(
+    arguments: list[str], message: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as error:
+        cli.main(arguments)
+
+    assert error.value.code != 0
+    assert message in capsys.readouterr().err
+
+
 def test_unknown_benchmark_preset_exits_with_a_readable_error(
     capsys: pytest.CaptureFixture[str],
 ) -> None:

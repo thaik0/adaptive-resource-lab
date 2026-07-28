@@ -9,6 +9,7 @@ from time import perf_counter
 
 from .benchmark import BenchmarkConfigurationError, run_benchmark
 from .config import ConfigurationError, load_experiment_config
+from .profile_run import ProfileConfigurationError, run_profile
 from .runner import TrialExecutionError, run_configured_experiment
 
 
@@ -37,6 +38,21 @@ def build_parser() -> argparse.ArgumentParser:
         default="quick",
         help="fixed benchmark preset to run: quick (default) or full",
     )
+    profile_parser = subparsers.add_parser(
+        "profile", help="profile serial heterogeneous trial execution"
+    )
+    profile_parser.add_argument(
+        "--requests",
+        type=_positive_profile_value,
+        default=60_000,
+        help="balanced requests per trial (default: 60000)",
+    )
+    profile_parser.add_argument(
+        "--trials",
+        type=_positive_profile_value,
+        default=20,
+        help="serial trials to profile (default: 20)",
+    )
     return parser
 
 
@@ -48,6 +64,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             run_benchmark(arguments.preset)
         except BenchmarkConfigurationError as error:
+            parser.error(str(error))
+        return 0
+
+    if arguments.command == "profile":
+        try:
+            run_profile(
+                request_count=arguments.requests,
+                trial_count=arguments.trials,
+            )
+        except ProfileConfigurationError as error:
             parser.error(str(error))
         return 0
 
@@ -82,6 +108,17 @@ def _positive_worker_count(value: str) -> int:
     if workers < 1:
         raise argparse.ArgumentTypeError("workers must be at least 1")
     return workers
+
+
+def _positive_profile_value(value: str) -> int:
+    """Parse one positive profiling workload size or trial count."""
+    try:
+        parsed_value = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("value must be an integer") from error
+    if parsed_value < 1:
+        raise argparse.ArgumentTypeError("value must be at least 1")
+    return parsed_value
 
 
 if __name__ == "__main__":
