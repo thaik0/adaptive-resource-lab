@@ -1,8 +1,12 @@
-"""Dispatch validated configurations to existing canonical experiments."""
+"""Deterministic serial or process-based orchestration for configured runs."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from dataclasses import dataclass
+from multiprocessing import get_context
+from pathlib import Path
+from typing import TypeVar
 
 from . import baseline, heterogeneous, regime_change
 from .config import ExperimentRunConfig
@@ -13,52 +17,205 @@ ExperimentResult = (
     | regime_change.ExperimentResult
     | heterogeneous.ExperimentResult
 )
-ExperimentRunner = Callable[[ExperimentRunConfig], ExperimentResult]
+TrialResult = (
+    baseline.TrialResult | regime_change.TrialResult | heterogeneous.TrialResult
+)
+T = TypeVar("T", bound=TrialResult)
 
 
-def run_configured_experiment(config: ExperimentRunConfig) -> ExperimentResult:
-    """Run one canonical experiment using selected policies and exact seeds."""
+@dataclass(frozen=True)
+class TrialTask:
+    """One independent configured trial and its requested presentation order."""
+
+    experiment: str
+    policy_id: str
+    seed: int
+    policy_order: int
+    seed_order: int
+
+
+@dataclass(frozen=True)
+class _CompletedTrial:
+    """A serializable worker result paired with its task ordering metadata."""
+
+    task: TrialTask
+    result: TrialResult
+
+
+class TrialExecutionError(RuntimeError):
+    """Identify a configured trial that could not complete successfully."""
+
+    def __init__(self, task: TrialTask, cause: Exception) -> None:
+        self.task = task
+        self.cause = cause
+        super().__init__(
+            "Trial failed:\n"
+            f"  experiment: {task.experiment}\n"
+            f"  policy: {task.policy_id}\n"
+            f"  seed: {task.seed}\n\n"
+            f"{type(cause).__name__}: {cause}"
+        )
+
+
+def validate_worker_count(workers: int) -> None:
+    """Reject worker counts that cannot select a deterministic execution path."""
+    if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
+        raise ValueError("workers must be an integer greater than or equal to 1")
+
+
+def build_trial_tasks(config: ExperimentRunConfig) -> tuple[TrialTask, ...]:
+    """Build policy-major tasks while preserving the config's exact order."""
+    return tuple(
+        TrialTask(
+            experiment=config.experiment,
+            policy_id=policy_id,
+            seed=seed,
+            policy_order=policy_order,
+            seed_order=seed_order,
+        )
+        for policy_order, policy_id in enumerate(config.policies)
+        for seed_order, seed in enumerate(config.seeds)
+    )
+
+
+def run_configured_experiment(
+    config: ExperimentRunConfig, workers: int = 1
+) -> ExperimentResult:
+    """Run one configured experiment without letting worker count affect results.
+
+    Workers receive only immutable task metadata.  Each worker calls the
+    existing one-trial function, which builds its own policy, servers,
+    simulator, metric collector, and scenario workload.  The parent restores
+    config order before aggregating and writing the final artifacts.
+    """
+    validate_worker_count(workers)
+    tasks = build_trial_tasks(config)
+    completed_trials = _execute_trial_tasks(tasks, workers)
+    ordered_trials = _restore_task_order(completed_trials)
+    return _aggregate_and_write(config, ordered_trials)
+
+
+def _execute_trial_tasks(
+    tasks: tuple[TrialTask, ...], workers: int
+) -> list[_CompletedTrial]:
+    """Execute tasks serially or in fresh spawn-compatible worker processes."""
+    if workers == 1:
+        return [_run_task_or_raise(task) for task in tasks]
+
+    completed_trials: list[_CompletedTrial] = []
+    # Explicit spawn support prevents this code from depending on forked
+    # process memory and matches macOS's normal multiprocessing behavior.
+    with ProcessPoolExecutor(
+        max_workers=workers, mp_context=get_context("spawn")
+    ) as executor:
+        futures = {
+            executor.submit(_run_trial_task, task): task
+            for task in tasks
+        }
+        for future in as_completed(futures):
+            task = futures[future]
+            try:
+                completed_trials.append(future.result())
+            except Exception as error:
+                for pending_future in futures:
+                    pending_future.cancel()
+                raise TrialExecutionError(task, error) from error
+    return completed_trials
+
+
+def _run_task_or_raise(task: TrialTask) -> _CompletedTrial:
+    """Run a serial task while giving failures the same context as pool work."""
     try:
-        runner = _EXPERIMENT_RUNNERS[config.experiment]
-    except KeyError as error:
-        raise ValueError(f"unsupported experiment {config.experiment!r}") from error
-    return runner(config)
+        return _run_trial_task(task)
+    except Exception as error:
+        raise TrialExecutionError(task, error) from error
 
 
-def _policy_names(config: ExperimentRunConfig) -> tuple[str, ...]:
-    """Translate config identifiers without changing their requested order."""
-    return tuple(policy_display_name(identifier) for identifier in config.policies)
+def _run_trial_task(task: TrialTask) -> _CompletedTrial:
+    """Construct fresh trial state locally and return only immutable metrics."""
+    policy_name = policy_display_name(task.policy_id)
+    if task.experiment == "baseline":
+        result: TrialResult = baseline.run_trial(
+            policy_name, task.seed, trial=task.seed_order
+        )
+    elif task.experiment == "regime_change":
+        result = regime_change.run_trial(
+            policy_name, task.seed, trial=task.seed_order
+        )
+    elif task.experiment == "heterogeneous":
+        result = heterogeneous.run_trial(
+            policy_name, task.seed, trial=task.seed_order
+        )
+    else:
+        raise ValueError(f"unsupported experiment {task.experiment!r}")
+    return _CompletedTrial(task=task, result=result)
 
 
-def _run_baseline(config: ExperimentRunConfig) -> baseline.ExperimentResult:
-    return baseline.run_experiment(
-        config.output_dir,
-        seeds=config.seeds,
-        policy_names=_policy_names(config),
-        print_summary=False,
+def _restore_task_order(
+    completed_trials: list[_CompletedTrial],
+) -> list[_CompletedTrial]:
+    """Discard process completion order in favor of explicit config ordering."""
+    return sorted(
+        completed_trials,
+        key=lambda completed: (
+            completed.task.policy_order,
+            completed.task.seed_order,
+        ),
     )
 
 
-def _run_regime_change(config: ExperimentRunConfig) -> regime_change.ExperimentResult:
-    return regime_change.run_experiment(
-        config.output_dir,
-        seeds=config.seeds,
-        policy_names=_policy_names(config),
-        print_summary=False,
-    )
+def _aggregate_and_write(
+    config: ExperimentRunConfig, completed_trials: list[_CompletedTrial]
+) -> ExperimentResult:
+    """Aggregate and write only after every configured trial succeeded."""
+    trial_results = [completed.result for completed in completed_trials]
+    output_dir = Path(config.output_dir)
+
+    if config.experiment == "baseline":
+        trials = _expect_trial_type(trial_results, baseline.TrialResult)
+        summaries = baseline.aggregate_trial_results(trials)
+        baseline.write_trial_metrics_csv(trials, output_dir / "trial_metrics.csv")
+        baseline.write_summary_metrics_csv(summaries, output_dir / "summary_metrics.csv")
+        from .plotting import create_baseline_plots
+
+        create_baseline_plots(summaries, output_dir)
+        return baseline.ExperimentResult(
+            trials=tuple(trials), summaries=tuple(summaries)
+        )
+
+    if config.experiment == "regime_change":
+        trials = _expect_trial_type(trial_results, regime_change.TrialResult)
+        summaries = regime_change.aggregate_trial_results(trials)
+        regime_change.write_trial_metrics_csv(trials, output_dir / "trial_metrics.csv")
+        regime_change.write_summary_metrics_csv(summaries, output_dir / "summary_metrics.csv")
+        from .plotting import create_regime_change_plots
+
+        create_regime_change_plots(summaries, output_dir)
+        return regime_change.ExperimentResult(
+            trials=tuple(trials), summaries=tuple(summaries)
+        )
+
+    if config.experiment == "heterogeneous":
+        trials = _expect_trial_type(trial_results, heterogeneous.TrialResult)
+        summaries = heterogeneous.aggregate_trial_results(trials)
+        heterogeneous.write_trial_metrics_csv(trials, output_dir / "trial_metrics.csv")
+        heterogeneous.write_summary_metrics_csv(
+            summaries, output_dir / "summary_metrics.csv"
+        )
+        from .plotting import create_heterogeneous_plots
+
+        create_heterogeneous_plots(summaries, output_dir)
+        return heterogeneous.ExperimentResult(
+            trials=tuple(trials), summaries=tuple(summaries)
+        )
+
+    raise ValueError(f"unsupported experiment {config.experiment!r}")
 
 
-def _run_heterogeneous(config: ExperimentRunConfig) -> heterogeneous.ExperimentResult:
-    return heterogeneous.run_experiment(
-        config.output_dir,
-        seeds=config.seeds,
-        policy_names=_policy_names(config),
-        print_summary=False,
-    )
-
-
-_EXPERIMENT_RUNNERS: dict[str, ExperimentRunner] = {
-    "baseline": _run_baseline,
-    "regime_change": _run_regime_change,
-    "heterogeneous": _run_heterogeneous,
-}
+def _expect_trial_type(
+    trial_results: list[TrialResult], expected_type: type[T]
+) -> list[T]:
+    """Narrow an internal union after dispatching by canonical experiment."""
+    if not all(isinstance(result, expected_type) for result in trial_results):
+        raise RuntimeError("trial result type did not match its configured experiment")
+    return [result for result in trial_results if isinstance(result, expected_type)]

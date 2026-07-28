@@ -63,6 +63,36 @@ identifiers, explicit trial seeds, and output directory. The runner validates
 those choices, maps them to the existing scenario functions, and leaves the
 simulator independent of both the CLI and configuration format.
 
+### Phase II parallel trial execution
+
+Configured runs accept `--workers N` (default `1`) to execute independent
+policy/seed trials in separate processes:
+
+```text
+Config
+  ↓
+Trial tasks
+  ├─ policy A / seed 0 ─→ worker
+  ├─ policy A / seed 1 ─→ worker
+  ├─ policy B / seed 0 ─→ worker
+  └─ policy B / seed 1 ─→ worker
+                          ↓
+                    unordered finishes
+                          ↓
+                  deterministic sort
+                          ↓
+                   aggregation / output
+```
+
+Execution order is allowed to be nondeterministic, but experiment semantics
+and output order are deterministic. A task carries the requested policy and
+seed ordering, so finished trial results are sorted back into that order before
+any floating-point aggregation or artifact writing. Each worker constructs
+fresh policy, server, simulator, metrics, and scenario state locally; only
+simple task metadata goes into the process and immutable trial metrics return
+to the parent. The parent alone writes CSVs and plots after every trial has
+succeeded.
+
 ## End-to-end workflow
 
 1. Receives the request at its `arrival_time`.

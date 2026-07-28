@@ -85,6 +85,20 @@ arl run configs/heterogeneous.json
 python -m adaptive_resource_lab run configs/heterogeneous.json
 ```
 
+### Parallel config runs
+
+Configured trials are independent, so a run can use multiple processes:
+
+```bash
+arl run configs/heterogeneous.json --workers 4
+```
+
+`--workers 1` is the default. Worker count is an execution choice, not part of
+the JSON schema: it does not change experiment seeds or results. Each process
+runs fresh policy and simulator state for one policy/seed trial; completed
+trials are sorted back into the configuration's policy and seed order before
+aggregation, CSV writing, and plot generation.
+
 For example:
 
 ```json
@@ -143,9 +157,9 @@ and simplified learning objectives. It is a local simulator, not a cloud
 scheduler. The contextual policy also approximates mixed-class FIFO queues by
 using the current request class for outstanding work.
 
-Before adding parallel trial execution, the runner should define how failures
-are collected and reported deterministically, while preserving a stable output
-ordering independent of worker completion order.
+Process-level parallelism only covers independent trials. It is not distributed
+execution, and very small configurations can be slower with multiple workers
+because process startup has a fixed cost.
 
 ## Deeper walkthrough
 

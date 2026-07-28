@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from adaptive_resource_lab import cli
+from adaptive_resource_lab.runner import TrialExecutionError, TrialTask
 
 
 def write_valid_config(tmp_path: Path) -> Path:
@@ -31,15 +32,32 @@ def test_run_command_loads_a_valid_config_and_prints_a_summary(
     config_path = write_valid_config(tmp_path)
     captured_configs = []
 
-    def fake_runner(config: object) -> SimpleNamespace:
+    def fake_runner(config: object, workers: int = 1) -> SimpleNamespace:
         captured_configs.append(config)
+        assert workers == 1
         return SimpleNamespace(trials=(object(),), summaries=(object(),))
 
     monkeypatch.setattr(cli, "run_configured_experiment", fake_runner)
 
     assert cli.main(["run", str(config_path)]) == 0
     assert len(captured_configs) == 1
-    assert "Completed baseline: 1 trial(s), 1 policy/policies" in capsys.readouterr().out
+    assert "Completed 1 trials with 1 worker(s)" in capsys.readouterr().out
+
+
+def test_workers_argument_is_forwarded_to_the_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_path = write_valid_config(tmp_path)
+    captured_workers: list[int] = []
+
+    def fake_runner(config: object, workers: int = 1) -> SimpleNamespace:
+        captured_workers.append(workers)
+        return SimpleNamespace(trials=(object(),), summaries=(object(),))
+
+    monkeypatch.setattr(cli, "run_configured_experiment", fake_runner)
+
+    assert cli.main(["run", str(config_path), "--workers", "2"]) == 0
+    assert captured_workers == [2]
 
 
 def test_invalid_config_returns_a_readable_nonzero_exit(
@@ -64,3 +82,35 @@ def test_help_and_missing_config_argument_exit_cleanly(
         cli.main(["run"])
     assert argument_error.value.code != 0
     assert "the following arguments are required: config" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "two", "true"])
+def test_invalid_workers_exit_with_a_readable_parser_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], value: str
+) -> None:
+    with pytest.raises(SystemExit) as error:
+        cli.main(["run", str(write_valid_config(tmp_path)), "--workers", value])
+
+    assert error.value.code != 0
+    assert "workers must be" in capsys.readouterr().err
+
+
+def test_trial_failure_exits_nonzero_with_trial_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def failing_runner(config: object, workers: int = 1) -> SimpleNamespace:
+        raise TrialExecutionError(
+            TrialTask("baseline", "least_loaded", 7, 0, 0),
+            RuntimeError("controlled failure"),
+        )
+
+    monkeypatch.setattr(cli, "run_configured_experiment", failing_runner)
+
+    with pytest.raises(SystemExit) as error:
+        cli.main(["run", str(write_valid_config(tmp_path))])
+
+    assert error.value.code != 0
+    stderr = capsys.readouterr().err
+    assert "experiment: baseline" in stderr
+    assert "policy: least_loaded" in stderr
+    assert "seed: 7" in stderr

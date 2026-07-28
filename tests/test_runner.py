@@ -2,12 +2,41 @@ from __future__ import annotations
 
 import csv
 import json
+import subprocess
+import sys
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
 from pathlib import Path
 
 import pytest
 
 from adaptive_resource_lab.config import ExperimentRunConfig, load_experiment_config
-from adaptive_resource_lab.runner import run_configured_experiment
+from adaptive_resource_lab.runner import (
+    TrialExecutionError,
+    _CompletedTrial,
+    _restore_task_order,
+    build_trial_tasks,
+    run_configured_experiment,
+    validate_worker_count,
+)
+
+
+def _process_pool_is_available() -> bool:
+    """Return whether this environment permits ProcessPoolExecutor resources."""
+    try:
+        with ProcessPoolExecutor(
+            max_workers=1, mp_context=get_context("spawn")
+        ):
+            pass
+    except (NotImplementedError, OSError):
+        return False
+    return True
+
+
+requires_process_pool = pytest.mark.skipif(
+    not _process_pool_is_available(),
+    reason="the current environment does not permit ProcessPoolExecutor semaphores",
+)
 
 
 @pytest.mark.parametrize(
@@ -123,6 +152,170 @@ def test_configured_run_csvs_are_deterministic_across_output_directories(
         assert (first_directory / filename).read_text(encoding="utf-8") == (
             second_directory / filename
         ).read_text(encoding="utf-8")
+
+
+def test_task_construction_preserves_requested_policy_and_seed_order() -> None:
+    config = ExperimentRunConfig(
+        experiment="baseline",
+        policies=("least_loaded", "ucb"),
+        seeds=(8, 3, 20),
+        output_dir=Path("ignored"),
+    )
+
+    tasks = build_trial_tasks(config)
+    assert len(tasks) == len(config.policies) * len(config.seeds)
+    assert [
+        (task.policy_id, task.seed, task.policy_order, task.seed_order)
+        for task in tasks
+    ] == [
+        ("least_loaded", 8, 0, 0),
+        ("least_loaded", 3, 0, 1),
+        ("least_loaded", 20, 0, 2),
+        ("ucb", 8, 1, 0),
+        ("ucb", 3, 1, 1),
+        ("ucb", 20, 1, 2),
+    ]
+
+
+@pytest.mark.parametrize("workers", [0, -1, True, 1.0, "2"])
+def test_invalid_programmatic_worker_counts_are_rejected(workers: object) -> None:
+    with pytest.raises(ValueError, match="workers must be an integer"):
+        validate_worker_count(workers)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("experiment", "policy"),
+    [
+        ("baseline", "least_loaded"),
+        ("regime_change", "queue_aware_ucb"),
+        ("heterogeneous", "contextual_queue_aware_ucb"),
+    ],
+)
+@requires_process_pool
+def test_serial_and_parallel_csvs_match_for_each_experiment_family(
+    tmp_path: Path, experiment: str, policy: str
+) -> None:
+    serial_directory = tmp_path / f"{experiment}-serial"
+    parallel_directory = tmp_path / f"{experiment}-parallel"
+    serial_config = ExperimentRunConfig(
+        experiment=experiment,
+        policies=(policy,),
+        seeds=(8, 3),
+        output_dir=serial_directory,
+    )
+    parallel_config = ExperimentRunConfig(
+        experiment=experiment,
+        policies=(policy,),
+        seeds=(8, 3),
+        output_dir=parallel_directory,
+    )
+
+    run_configured_experiment(serial_config, workers=1)
+    parallel_result = run_configured_experiment(parallel_config, workers=2)
+
+    assert [trial.seed for trial in parallel_result.trials] == [8, 3]
+    for filename in ("trial_metrics.csv", "summary_metrics.csv"):
+        assert (serial_directory / filename).read_bytes() == (
+            parallel_directory / filename
+        ).read_bytes()
+
+
+@requires_process_pool
+def test_worker_count_does_not_change_configured_csvs(tmp_path: Path) -> None:
+    directories = {workers: tmp_path / f"workers-{workers}" for workers in (1, 2, 4)}
+    for workers, output_dir in directories.items():
+        run_configured_experiment(
+            ExperimentRunConfig(
+                experiment="baseline",
+                policies=("ucb", "random"),
+                seeds=(8, 3, 20),
+                output_dir=output_dir,
+            ),
+            workers=workers,
+        )
+
+    for filename in ("trial_metrics.csv", "summary_metrics.csv"):
+        serial_bytes = (directories[1] / filename).read_bytes()
+        assert serial_bytes == (directories[2] / filename).read_bytes()
+        assert serial_bytes == (directories[4] / filename).read_bytes()
+
+
+def test_restore_task_order_ignores_completion_order() -> None:
+    config = ExperimentRunConfig(
+        experiment="baseline",
+        policies=("ucb", "random"),
+        seeds=(8, 3),
+        output_dir=Path("ignored"),
+    )
+    tasks = build_trial_tasks(config)
+    completed_out_of_order = [
+        _CompletedTrial(task=task, result=object())  # type: ignore[arg-type]
+        for task in reversed(tasks)
+    ]
+
+    ordered = _restore_task_order(completed_out_of_order)
+
+    assert [completed.task for completed in ordered] == list(tasks)
+
+
+@requires_process_pool
+def test_parallel_trial_failure_has_context_and_writes_no_partial_csv(
+    tmp_path: Path,
+) -> None:
+    output_dir = tmp_path / "failed"
+    config = ExperimentRunConfig(
+        experiment="baseline",
+        policies=("not_a_policy",),
+        seeds=(7,),
+        output_dir=output_dir,
+    )
+
+    with pytest.raises(TrialExecutionError) as error:
+        run_configured_experiment(config, workers=2)
+
+    message = str(error.value)
+    assert "experiment: baseline" in message
+    assert "policy: not_a_policy" in message
+    assert "seed: 7" in message
+    assert not (output_dir / "trial_metrics.csv").exists()
+    assert not (output_dir / "summary_metrics.csv").exists()
+
+
+@requires_process_pool
+def test_module_entry_point_runs_parallel_trials_without_recursive_workers(
+    tmp_path: Path,
+) -> None:
+    config_path = tmp_path / "module-run.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "experiment": "baseline",
+                "policies": ["least_loaded"],
+                "seeds": [7],
+                "output_dir": str(tmp_path / "module-output"),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "adaptive_resource_lab",
+            "run",
+            str(config_path),
+            "--workers",
+            "2",
+        ],
+        capture_output=True,
+        cwd=Path(__file__).parents[1],
+        encoding="utf-8",
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert "Completed 1 trials with 2 worker(s)" in completed.stdout
 
 
 def _load_small_baseline_config(path: Path, output_dir: Path) -> ExperimentRunConfig:
