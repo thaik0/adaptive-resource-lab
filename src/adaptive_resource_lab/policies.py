@@ -420,6 +420,11 @@ class ContextualQueueAwareUCBPolicy:
     """
 
     _MINIMUM_SERVICE_TIME = 1e-9
+    _WORKLOAD_CLASSES = (
+        WorkloadClass.SMALL,
+        WorkloadClass.MEDIUM,
+        WorkloadClass.LARGE,
+    )
 
     def __init__(self, alpha: float = 1.0) -> None:
         if not isfinite(alpha) or alpha < 0.0:
@@ -431,29 +436,44 @@ class ContextualQueueAwareUCBPolicy:
     @property
     def selection_counts(self) -> dict[tuple[int, WorkloadClass], int]:
         """Return copied immediate assignment counts by server and class."""
-        return dict(self._selection_counts)
+        return self._diagnostic_counts(self._selection_counts)
 
     @property
     def observation_counts(self) -> dict[tuple[int, WorkloadClass], int]:
         """Return copied completed-outcome counts by server and class."""
-        return dict(self._observation_counts)
+        return self._diagnostic_counts(self._observation_counts)
 
     @property
     def estimated_mean_service_times(self) -> dict[tuple[int, WorkloadClass], float]:
         """Return copied running service-time means by server and class."""
-        return dict(self._estimated_mean_service_times)
+        return {
+            (server_id, workload_class): self._estimated_mean_service_times[
+                server_index
+            ][workload_index]
+            for server_index, server_id in enumerate(self._server_ids)
+            for workload_index, workload_class in enumerate(self._WORKLOAD_CLASSES)
+            if self._observation_counts[server_index][workload_index] > 0
+        }
 
     @property
     def pending_request_contexts(self) -> dict[int, WorkloadClass]:
         """Return copied request contexts awaiting delayed feedback."""
-        return dict(self._pending_request_context)
+        return {
+            request_id: self._WORKLOAD_CLASSES[workload_index]
+            for request_id, workload_index in self._pending_request_context.items()
+        }
 
     def reset(self) -> None:
         """Clear contextual assignments and estimates while retaining ``alpha``."""
-        self._selection_counts: dict[tuple[int, WorkloadClass], int] = {}
-        self._observation_counts: dict[tuple[int, WorkloadClass], int] = {}
-        self._estimated_mean_service_times: dict[tuple[int, WorkloadClass], float] = {}
-        self._pending_request_context: dict[int, WorkloadClass] = {}
+        # These matrices are indexed as [server sequence index][workload class
+        # index]. The simulator provides one stable, unique server sequence per
+        # run; server IDs remain available for diagnostics and delayed feedback.
+        self._server_ids: tuple[int, ...] = ()
+        self._server_indexes_by_id: dict[int, int] = {}
+        self._selection_counts: list[list[int]] = []
+        self._observation_counts: list[list[int]] = []
+        self._estimated_mean_service_times: list[list[float]] = []
+        self._pending_request_context: dict[int, int] = {}
 
     def select_server(
         self,
@@ -471,40 +491,33 @@ class ContextualQueueAwareUCBPolicy:
         if not servers:
             raise ValueError("cannot select a server from an empty server collection")
 
-        workload_class = request.workload_class
-        for index, server in enumerate(servers):
-            pair = (server.config.server_id, workload_class)
-            if self._selection_counts.get(pair, 0) == 0:
-                return self._record_selection(index, request, servers)
-
-        unobserved_indexes = [
-            index
-            for index, server in enumerate(servers)
-            if self._observation_counts.get(
-                (server.config.server_id, workload_class), 0
-            )
-            == 0
-        ]
-        if unobserved_indexes:
-            selected_index = min(
-                unobserved_indexes,
-                key=lambda index: (
-                    self._selection_counts.get(
-                        (servers[index].config.server_id, workload_class), 0
-                    ),
-                    index,
-                ),
-            )
-            return self._record_selection(selected_index, request, servers)
+        if not self._server_ids:
+            self._initialize_contextual_storage(servers)
+        workload_index = self._workload_index(request.workload_class)
+        selection_counts = self._selection_counts
+        for index in range(len(servers)):
+            if selection_counts[index][workload_index] == 0:
+                return self._record_selection(index, request, workload_index)
 
         observation_counts = self._observation_counts
-        candidates: list[tuple[Server, tuple[int, WorkloadClass], int]] = []
+        selected_index = -1
+        fewest_assignments = 0
+        for index in range(len(servers)):
+            if observation_counts[index][workload_index] != 0:
+                continue
+            assignment_count = selection_counts[index][workload_index]
+            if (
+                selected_index == -1
+                or assignment_count < fewest_assignments
+            ):
+                selected_index = index
+                fewest_assignments = assignment_count
+        if selected_index != -1:
+            return self._record_selection(selected_index, request, workload_index)
+
         total_context_observations = 0
-        for server in servers:
-            pair = (server.config.server_id, workload_class)
-            observation_count = observation_counts[pair]
-            candidates.append((server, pair, observation_count))
-            total_context_observations += observation_count
+        for index in range(len(servers)):
+            total_context_observations += observation_counts[index][workload_index]
 
         alpha = self.alpha
         log_total_context_observations = log(total_context_observations)
@@ -512,8 +525,9 @@ class ContextualQueueAwareUCBPolicy:
         minimum_service_time = self._MINIMUM_SERVICE_TIME
         selected_index = 0
         best_predicted_latency = float("inf")
-        for index, (server, pair, observation_count) in enumerate(candidates):
-            mean_service_time = estimated_mean_service_times[pair]
+        for index, server in enumerate(servers):
+            observation_count = observation_counts[index][workload_index]
+            mean_service_time = estimated_mean_service_times[index][workload_index]
             bonus = alpha * sqrt(
                 2.0 * log_total_context_observations / observation_count
             )
@@ -528,25 +542,25 @@ class ContextualQueueAwareUCBPolicy:
                 selected_index = index
                 best_predicted_latency = predicted_latency
 
-        return self._record_selection(selected_index, request, servers)
+        return self._record_selection(selected_index, request, workload_index)
 
     def observe(self, outcome: RequestOutcome) -> None:
         """Learn an assigned request's service time using its saved context."""
         try:
-            workload_class = self._pending_request_context.pop(outcome.request_id)
+            workload_index = self._pending_request_context.pop(outcome.request_id)
         except KeyError as error:
             raise ValueError(
                 "cannot observe an outcome for unknown request ID "
                 f"{outcome.request_id}"
             ) from error
 
-        pair = (outcome.server_id, workload_class)
-        old_count = self._observation_counts.get(pair, 0)
+        server_index = self._server_indexes_by_id[outcome.server_id]
+        old_count = self._observation_counts[server_index][workload_index]
         new_count = old_count + 1
-        old_mean = self._estimated_mean_service_times.get(pair, 0.0)
+        old_mean = self._estimated_mean_service_times[server_index][workload_index]
 
-        self._observation_counts[pair] = new_count
-        self._estimated_mean_service_times[pair] = old_mean + (
+        self._observation_counts[server_index][workload_index] = new_count
+        self._estimated_mean_service_times[server_index][workload_index] = old_mean + (
             outcome.service_time - old_mean
         ) / new_count
 
@@ -554,7 +568,7 @@ class ContextualQueueAwareUCBPolicy:
         self,
         index: int,
         request: Request,
-        servers: Sequence[Server],
+        workload_index: int,
     ) -> int:
         """Record the immediate assignment and context needed for feedback."""
         if request.request_id in self._pending_request_context:
@@ -563,10 +577,44 @@ class ContextualQueueAwareUCBPolicy:
                 f"{request.request_id}"
             )
 
-        pair = (servers[index].config.server_id, request.workload_class)
-        self._selection_counts[pair] = self._selection_counts.get(pair, 0) + 1
-        self._pending_request_context[request.request_id] = request.workload_class
+        self._selection_counts[index][workload_index] += 1
+        self._pending_request_context[request.request_id] = workload_index
         return index
+
+    def _initialize_contextual_storage(self, servers: Sequence[Server]) -> None:
+        """Bind compact contextual storage to the run's stable server sequence."""
+        self._server_ids = tuple(server.config.server_id for server in servers)
+        self._server_indexes_by_id = {
+            server_id: index for index, server_id in enumerate(self._server_ids)
+        }
+        workload_count = len(self._WORKLOAD_CLASSES)
+        self._selection_counts = [[0] * workload_count for _ in servers]
+        self._observation_counts = [[0] * workload_count for _ in servers]
+        self._estimated_mean_service_times = [
+            [0.0] * workload_count for _ in servers
+        ]
+
+    def _diagnostic_counts(
+        self, counts: list[list[int]]
+    ) -> dict[tuple[int, WorkloadClass], int]:
+        """Reconstruct copied tuple-key diagnostics outside the hot path."""
+        return {
+            (server_id, workload_class): counts[server_index][workload_index]
+            for server_index, server_id in enumerate(self._server_ids)
+            for workload_index, workload_class in enumerate(self._WORKLOAD_CLASSES)
+            if counts[server_index][workload_index] > 0
+        }
+
+    @staticmethod
+    def _workload_index(workload_class: WorkloadClass) -> int:
+        """Map the three supported workload classes without enum hashing."""
+        if workload_class is WorkloadClass.SMALL:
+            return 0
+        if workload_class is WorkloadClass.MEDIUM:
+            return 1
+        if workload_class is WorkloadClass.LARGE:
+            return 2
+        raise TypeError("workload_class must be a WorkloadClass")
 
     def _predicted_latency(
         self,
@@ -587,9 +635,12 @@ class ContextualQueueAwareUCBPolicy:
         total_context_observations: int,
     ) -> float:
         """Return a positive contextual lower-confidence service-time estimate."""
-        pair = (server_id, workload_class)
-        observation_count = self._observation_counts[pair]
-        mean_service_time = self._estimated_mean_service_times[pair]
+        server_index = self._server_indexes_by_id[server_id]
+        workload_index = self._workload_index(workload_class)
+        observation_count = self._observation_counts[server_index][workload_index]
+        mean_service_time = self._estimated_mean_service_times[server_index][
+            workload_index
+        ]
         bonus = self.alpha * sqrt(
             2.0 * log(total_context_observations) / observation_count
         )

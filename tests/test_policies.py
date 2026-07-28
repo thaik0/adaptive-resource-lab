@@ -732,36 +732,95 @@ def _warm_contextual_policy(
         )
 
 
-def _reference_contextual_selection(
-    policy: ContextualQueueAwareUCBPolicy,
-    request: Request,
-    servers: list[Server],
-) -> int:
-    """Return the original normal-path contextual scoring result for tests."""
-    workload_class = request.workload_class
-    total_context_observations = sum(
-        policy._observation_counts[(server.config.server_id, workload_class)]
-        for server in servers
-    )
+class TupleKeyReferenceContextualPolicy:
+    """Pre-optimization tuple-key semantics used only for equivalence tests."""
 
-    def predicted_latency(index: int) -> float:
-        server = servers[index]
-        pair = (server.config.server_id, workload_class)
-        observation_count = policy._observation_counts[pair]
-        mean_service_time = policy._estimated_mean_service_times[pair]
-        bonus = policy.alpha * sqrt(
-            2.0 * log(total_context_observations) / observation_count
-        )
-        optimistic_service_time = max(
-            mean_service_time - bonus,
-            policy._MINIMUM_SERVICE_TIME,
-        )
-        return (server.state.total_requests_in_system + 1) * optimistic_service_time
+    _MINIMUM_SERVICE_TIME = 1e-9
 
-    return min(
-        range(len(servers)),
-        key=lambda index: (predicted_latency(index), index),
-    )
+    def __init__(self, alpha: float) -> None:
+        self.alpha = alpha
+        self.reset()
+
+    def reset(self) -> None:
+        self.selection_counts: dict[tuple[int, WorkloadClass], int] = {}
+        self.observation_counts: dict[tuple[int, WorkloadClass], int] = {}
+        self.estimated_mean_service_times: dict[tuple[int, WorkloadClass], float] = {}
+        self.pending_request_contexts: dict[int, WorkloadClass] = {}
+
+    def select_server(self, request: Request, servers: list[Server]) -> int:
+        workload_class = request.workload_class
+        for index, server in enumerate(servers):
+            pair = (server.config.server_id, workload_class)
+            if self.selection_counts.get(pair, 0) == 0:
+                return self._record_selection(index, request, servers)
+
+        unobserved_indexes = [
+            index
+            for index, server in enumerate(servers)
+            if self.observation_counts.get(
+                (server.config.server_id, workload_class), 0
+            )
+            == 0
+        ]
+        if unobserved_indexes:
+            selected_index = min(
+                unobserved_indexes,
+                key=lambda index: (
+                    self.selection_counts.get(
+                        (servers[index].config.server_id, workload_class), 0
+                    ),
+                    index,
+                ),
+            )
+            return self._record_selection(selected_index, request, servers)
+
+        candidates: list[tuple[Server, tuple[int, WorkloadClass], int]] = []
+        total_context_observations = 0
+        for server in servers:
+            pair = (server.config.server_id, workload_class)
+            observation_count = self.observation_counts[pair]
+            candidates.append((server, pair, observation_count))
+            total_context_observations += observation_count
+
+        log_total_context_observations = log(total_context_observations)
+        selected_index = 0
+        best_predicted_latency = float("inf")
+        for index, (server, pair, observation_count) in enumerate(candidates):
+            mean_service_time = self.estimated_mean_service_times[pair]
+            bonus = self.alpha * sqrt(
+                2.0 * log_total_context_observations / observation_count
+            )
+            optimistic_service_time = max(
+                mean_service_time - bonus,
+                self._MINIMUM_SERVICE_TIME,
+            )
+            predicted_latency = (
+                server.state.total_requests_in_system + 1
+            ) * optimistic_service_time
+            if predicted_latency < best_predicted_latency:
+                selected_index = index
+                best_predicted_latency = predicted_latency
+
+        return self._record_selection(selected_index, request, servers)
+
+    def observe(self, outcome: RequestOutcome) -> None:
+        workload_class = self.pending_request_contexts.pop(outcome.request_id)
+        pair = (outcome.server_id, workload_class)
+        old_count = self.observation_counts.get(pair, 0)
+        new_count = old_count + 1
+        old_mean = self.estimated_mean_service_times.get(pair, 0.0)
+        self.observation_counts[pair] = new_count
+        self.estimated_mean_service_times[pair] = old_mean + (
+            outcome.service_time - old_mean
+        ) / new_count
+
+    def _record_selection(
+        self, index: int, request: Request, servers: list[Server]
+    ) -> int:
+        pair = (servers[index].config.server_id, request.workload_class)
+        self.selection_counts[pair] = self.selection_counts.get(pair, 0) + 1
+        self.pending_request_contexts[request.request_id] = request.workload_class
+        return index
 
 
 @pytest.mark.parametrize("alpha", (-0.1, float("inf"), float("-inf"), float("nan")))
@@ -1103,7 +1162,7 @@ def test_contextual_queue_aware_ucb_breaks_exact_score_ties_by_server_sequence()
         (WorkloadClass.LARGE, 0.0, (3, 3, 3), (1.0, 1.0, 5.0), (0, 0, 0)),
     ),
 )
-def test_contextual_queue_aware_ucb_matches_reference_normal_path_selection(
+def test_contextual_queue_aware_ucb_matches_tuple_key_reference_normal_path(
     workload_class: WorkloadClass,
     alpha: float,
     counts: tuple[int, int, int],
@@ -1113,21 +1172,106 @@ def test_contextual_queue_aware_ucb_matches_reference_normal_path_selection(
     policy = ContextualQueueAwareUCBPolicy(alpha=alpha)
     servers = make_servers(3)
     request = _contextual_request(100, workload_class)
+    reference = TupleKeyReferenceContextualPolicy(alpha)
+    policy._initialize_contextual_storage(servers)
+    workload_index = policy._workload_index(workload_class)
 
     for index, server in enumerate(servers):
         pair = (server.config.server_id, workload_class)
-        policy._selection_counts[pair] = 1
-        policy._observation_counts[pair] = counts[index]
-        policy._estimated_mean_service_times[pair] = means[index]
+        policy._selection_counts[index][workload_index] = 1
+        policy._observation_counts[index][workload_index] = counts[index]
+        policy._estimated_mean_service_times[index][workload_index] = means[index]
+        reference.selection_counts[pair] = 1
+        reference.observation_counts[pair] = counts[index]
+        reference.estimated_mean_service_times[pair] = means[index]
         server.state.queued_requests = loads[index]
 
-    expected_index = _reference_contextual_selection(policy, request, servers)
+    expected_index = reference.select_server(request, servers)
 
-    assert policy.select_server(request, servers, ForbiddenRng()) == expected_index  # type: ignore[arg-type]
+    assert (
+        policy.select_server(request, servers, ForbiddenRng()) == expected_index
+    )  # type: ignore[arg-type]
     assert policy.selection_counts[
         (servers[expected_index].config.server_id, workload_class)
     ] == 2
     assert policy.pending_request_contexts == {100: workload_class}
+
+
+@pytest.mark.parametrize("alpha", (0.0, 0.6, 1.0))
+@pytest.mark.parametrize("server_ids", ((0, 1, 2), (20, 10, 30)))
+def test_contextual_queue_aware_ucb_matches_tuple_key_reference_over_trajectories(
+    alpha: float, server_ids: tuple[int, int, int]
+) -> None:
+    policy = ContextualQueueAwareUCBPolicy(alpha=alpha)
+    reference = TupleKeyReferenceContextualPolicy(alpha)
+    servers = [
+        SimpleNamespace(
+            config=SimpleNamespace(server_id=server_id),
+            state=SimpleNamespace(total_requests_in_system=0),
+        )
+        for server_id in server_ids
+    ]
+    workload_classes = (
+        WorkloadClass.SMALL,
+        WorkloadClass.MEDIUM,
+        WorkloadClass.LARGE,
+        WorkloadClass.SMALL,
+        WorkloadClass.LARGE,
+        WorkloadClass.MEDIUM,
+    )
+    pending_outcomes: list[RequestOutcome] = []
+
+    for request_id in range(30):
+        if request_id % 3 == 2 and pending_outcomes:
+            outcome = pending_outcomes.pop(0)
+            policy.observe(outcome)
+            reference.observe(outcome)
+        if request_id % 5 == 4 and pending_outcomes:
+            outcome = pending_outcomes.pop()
+            policy.observe(outcome)
+            reference.observe(outcome)
+
+        for index, server in enumerate(servers):
+            server.state.total_requests_in_system = (request_id + 2 * index) % 4
+        request = _contextual_request(
+            request_id, workload_classes[request_id % len(workload_classes)]
+        )
+
+        expected_index = reference.select_server(request, servers)
+        assert (
+            policy.select_server(request, servers, ForbiddenRng()) == expected_index
+        )  # type: ignore[arg-type]
+        pending_outcomes.append(
+            make_outcome(
+                server_ids[expected_index],
+                0.5 + ((3 * request_id + expected_index) % 7) / 10,
+                request_id=request_id,
+            )
+        )
+        assert policy.selection_counts == reference.selection_counts
+        assert policy.observation_counts == reference.observation_counts
+        assert (
+            policy.estimated_mean_service_times
+            == reference.estimated_mean_service_times
+        )
+        assert policy.pending_request_contexts == reference.pending_request_contexts
+
+    while pending_outcomes:
+        outcome = pending_outcomes.pop()
+        policy.observe(outcome)
+        reference.observe(outcome)
+
+    assert policy.selection_counts == reference.selection_counts
+    assert policy.observation_counts == reference.observation_counts
+    assert policy.estimated_mean_service_times == reference.estimated_mean_service_times
+    assert policy.pending_request_contexts == reference.pending_request_contexts
+
+    policy.reset()
+    reference.reset()
+    assert policy.selection_counts == reference.selection_counts
+    assert policy.observation_counts == reference.observation_counts
+    assert policy.estimated_mean_service_times == reference.estimated_mean_service_times
+    assert policy.pending_request_contexts == reference.pending_request_contexts
 
 
 def test_contextual_queue_aware_ucb_needs_only_server_id_and_visible_queue_state() -> None:

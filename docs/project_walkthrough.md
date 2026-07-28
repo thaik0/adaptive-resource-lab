@@ -308,6 +308,14 @@ It selects the lowest predicted latency, breaking ties by server-list order.
 This preserves visible queue awareness: a LARGE request may use an idle Server
 1 instead of an overloaded LARGE-specialist Server 2.
 
+The policy originally kept these small statistics in readable tuple-key
+dictionaries such as `(server_id, workload_class)`. Profiling showed that
+constructing and hashing those keys dominated millions of hot-path operations,
+so its internal storage is now a server-sequence-by-workload-class list matrix.
+Copied diagnostics still use the same tuple-key dictionary format. This is a
+constant-factor Python interpreter optimization; it does not change the
+algorithm or its asymptotic complexity.
+
 The last formula is intentionally an approximation. A real FIFO queue can
 contain a mixture of SMALL, MEDIUM, and LARGE jobs, but the calculation treats
 all outstanding jobs as if their service behavior matched the request now
