@@ -85,6 +85,31 @@ arl run configs/heterogeneous.json
 python -m adaptive_resource_lab run configs/heterogeneous.json
 ```
 
+For config-driven execution, `output_dir` is the parent directory for
+self-contained run artifacts, rather than a directory whose contents are
+overwritten. Each successful invocation creates one new immutable-looking run
+directory:
+
+```text
+runs/
+└── 20260728T183012Z_heterogeneous_7fa21c3d/
+    ├── config.json
+    ├── metadata.json
+    ├── trial_metrics.csv
+    ├── summary_metrics.csv
+    └── plots/
+        ├── overall_mean_latency.png
+        ├── latency_by_workload.png
+        └── routing_by_workload.png
+```
+
+`config.json` is a normalized snapshot of the validated settings that were
+executed. `metadata.json` records concise provenance such as the code revision,
+worker count, run time, and UTC timestamps. The runner creates these artifacts
+in a temporary sibling directory and publishes the final directory only after
+trials, CSVs, plots, and metadata all succeed, so a failed run does not look
+like a completed one.
+
 ### Parallel config runs
 
 Configured trials are independent, so a run can use multiple processes:
@@ -97,7 +122,8 @@ arl run configs/heterogeneous.json --workers 4
 the JSON schema: it does not change experiment seeds or results. Each process
 runs fresh policy and simulator state for one policy/seed trial; completed
 trials are sorted back into the configuration's policy and seed order before
-aggregation, CSV writing, and plot generation.
+aggregation, CSV writing, and plot generation. Those parent-side artifacts are
+published as one run directory only after every step completes.
 
 For example:
 
@@ -106,12 +132,30 @@ For example:
   "experiment": "heterogeneous",
   "policies": ["least_loaded", "queue_aware_ucb", "contextual_queue_aware_ucb"],
   "seeds": [0, 1, 2],
-  "output_dir": "results/config_runs/heterogeneous_demo"
+  "output_dir": "runs"
 }
 ```
 
 Configs select a canonical experiment, policy subset, seed set, and output
-directory. They do not redefine servers, workloads, or simulator behavior.
+parent. They do not redefine servers, workloads, or simulator behavior.
+
+### Compare completed runs
+
+Compare two completed config-driven runs without modifying either historical
+directory:
+
+```bash
+arl compare runs/<run-a> runs/<run-b>
+# or
+python -m adaptive_resource_lab compare runs/<run-a> runs/<run-b>
+```
+
+The report shows shared and unique policies, summary-metric changes, seed
+overlap, provenance warnings, and paired trial deltas for shared policy / seed
+combinations. Different Git revisions or Python versions are warnings;
+different experiment families are rejected. Shared seeds make direct paired
+comparisons possible, but the tool does not perform statistical significance
+testing.
 
 ### Performance benchmark
 
@@ -199,6 +243,7 @@ configs/                    Example JSON run configurations
 experiments/                Canonical runnable entry points
 tests/                      Behavioral and deterministic regression tests
 results/                    Generated plots and CSV artifacts
+runs/                       Ignored self-contained config-driven run artifacts
 benchmarks/results/         Local machine-dependent benchmark CSV (ignored)
 profiles/                   Local machine-dependent cProfile artifacts (ignored)
 docs/project_walkthrough.md Detailed model and results guide
