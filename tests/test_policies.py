@@ -1,4 +1,5 @@
 import random
+from math import log, sqrt
 from types import SimpleNamespace
 
 import pytest
@@ -731,6 +732,38 @@ def _warm_contextual_policy(
         )
 
 
+def _reference_contextual_selection(
+    policy: ContextualQueueAwareUCBPolicy,
+    request: Request,
+    servers: list[Server],
+) -> int:
+    """Return the original normal-path contextual scoring result for tests."""
+    workload_class = request.workload_class
+    total_context_observations = sum(
+        policy._observation_counts[(server.config.server_id, workload_class)]
+        for server in servers
+    )
+
+    def predicted_latency(index: int) -> float:
+        server = servers[index]
+        pair = (server.config.server_id, workload_class)
+        observation_count = policy._observation_counts[pair]
+        mean_service_time = policy._estimated_mean_service_times[pair]
+        bonus = policy.alpha * sqrt(
+            2.0 * log(total_context_observations) / observation_count
+        )
+        optimistic_service_time = max(
+            mean_service_time - bonus,
+            policy._MINIMUM_SERVICE_TIME,
+        )
+        return (server.state.total_requests_in_system + 1) * optimistic_service_time
+
+    return min(
+        range(len(servers)),
+        key=lambda index: (predicted_latency(index), index),
+    )
+
+
 @pytest.mark.parametrize("alpha", (-0.1, float("inf"), float("-inf"), float("nan")))
 def test_contextual_queue_aware_ucb_rejects_negative_or_nonfinite_alpha(
     alpha: float,
@@ -1041,6 +1074,60 @@ def test_contextual_queue_aware_ucb_uses_contextual_speed_and_visible_queue_load
         equal_servers,
         ForbiddenRng(),  # type: ignore[arg-type]
     ) == 1
+
+
+def test_contextual_queue_aware_ucb_breaks_exact_score_ties_by_server_sequence() -> None:
+    policy = ContextualQueueAwareUCBPolicy(alpha=0.0)
+    servers = make_servers(3)
+    _warm_contextual_policy(
+        policy,
+        servers,
+        WorkloadClass.SMALL,
+        (1.0, 1.0, 2.0),
+        request_id_start=0,
+    )
+
+    assert policy.select_server(
+        _contextual_request(3, WorkloadClass.SMALL),
+        servers,
+        ForbiddenRng(),  # type: ignore[arg-type]
+    ) == 0
+
+
+@pytest.mark.parametrize(
+    ("workload_class", "alpha", "counts", "means", "loads"),
+    (
+        (WorkloadClass.SMALL, 0.0, (1, 1, 1), (1.0, 2.0, 3.0), (0, 0, 0)),
+        (WorkloadClass.MEDIUM, 1.0, (4, 1, 2), (2.0, 3.0, 1.5), (0, 3, 1)),
+        (WorkloadClass.LARGE, 1.0, (2, 6, 3), (1.0, 1.0, 4.0), (2, 0, 1)),
+        (WorkloadClass.LARGE, 0.0, (3, 3, 3), (1.0, 1.0, 5.0), (0, 0, 0)),
+    ),
+)
+def test_contextual_queue_aware_ucb_matches_reference_normal_path_selection(
+    workload_class: WorkloadClass,
+    alpha: float,
+    counts: tuple[int, int, int],
+    means: tuple[float, float, float],
+    loads: tuple[int, int, int],
+) -> None:
+    policy = ContextualQueueAwareUCBPolicy(alpha=alpha)
+    servers = make_servers(3)
+    request = _contextual_request(100, workload_class)
+
+    for index, server in enumerate(servers):
+        pair = (server.config.server_id, workload_class)
+        policy._selection_counts[pair] = 1
+        policy._observation_counts[pair] = counts[index]
+        policy._estimated_mean_service_times[pair] = means[index]
+        server.state.queued_requests = loads[index]
+
+    expected_index = _reference_contextual_selection(policy, request, servers)
+
+    assert policy.select_server(request, servers, ForbiddenRng()) == expected_index  # type: ignore[arg-type]
+    assert policy.selection_counts[
+        (servers[expected_index].config.server_id, workload_class)
+    ] == 2
+    assert policy.pending_request_contexts == {100: workload_class}
 
 
 def test_contextual_queue_aware_ucb_needs_only_server_id_and_visible_queue_state() -> None:
