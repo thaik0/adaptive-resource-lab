@@ -51,14 +51,14 @@ requires_process_pool = pytest.mark.skipif(
         ),
     ],
 )
-def test_dispatches_each_experiment_to_the_requested_output_directory(
+def test_dispatches_each_experiment_to_a_self_contained_run_directory(
     tmp_path: Path,
     experiment: str,
     policy: str,
     expected_display_name: str,
 ) -> None:
     output_dir = tmp_path / experiment
-    result = run_configured_experiment(
+    completed_run = run_configured_experiment(
         ExperimentRunConfig(
             experiment=experiment,
             policies=(policy,),
@@ -67,17 +67,19 @@ def test_dispatches_each_experiment_to_the_requested_output_directory(
         )
     )
 
-    assert len(result.trials) == 1
-    assert len(result.summaries) == 1
-    assert result.trials[0].policy == expected_display_name
-    assert result.trials[0].seed == 7
-    for filename in ("trial_metrics.csv", "summary_metrics.csv"):
-        assert (output_dir / filename).is_file()
+    assert len(completed_run.trials) == 1
+    assert len(completed_run.summaries) == 1
+    assert completed_run.trials[0].policy == expected_display_name
+    assert completed_run.trials[0].seed == 7
+    assert completed_run.run_dir.parent == output_dir
+    for filename in ("config.json", "metadata.json", "trial_metrics.csv", "summary_metrics.csv"):
+        assert (completed_run.run_dir / filename).is_file()
+    assert (completed_run.run_dir / "plots").is_dir()
 
 
 def test_selected_policy_and_seed_order_are_preserved(tmp_path: Path) -> None:
     output_dir = tmp_path / "subset"
-    result = run_configured_experiment(
+    completed_run = run_configured_experiment(
         ExperimentRunConfig(
             experiment="baseline",
             policies=("ucb", "random"),
@@ -86,13 +88,15 @@ def test_selected_policy_and_seed_order_are_preserved(tmp_path: Path) -> None:
         )
     )
 
-    assert [(trial.policy, trial.seed) for trial in result.trials] == [
+    assert [(trial.policy, trial.seed) for trial in completed_run.trials] == [
         ("UCB", 9),
         ("UCB", 2),
         ("Random", 9),
         ("Random", 2),
     ]
-    with (output_dir / "trial_metrics.csv").open(newline="", encoding="utf-8") as file:
+    with (completed_run.run_dir / "trial_metrics.csv").open(
+        newline="", encoding="utf-8"
+    ) as file:
         rows = list(csv.DictReader(file))
     assert [(row["policy"], int(row["seed"])) for row in rows] == [
         ("UCB", 9),
@@ -105,7 +109,7 @@ def test_selected_policy_and_seed_order_are_preserved(tmp_path: Path) -> None:
 def test_policy_order_does_not_change_each_policy_seed_result(tmp_path: Path) -> None:
     first_directory = tmp_path / "first-order"
     second_directory = tmp_path / "second-order"
-    first_result = run_configured_experiment(
+    first_run = run_configured_experiment(
         ExperimentRunConfig(
             experiment="baseline",
             policies=("random", "least_loaded"),
@@ -113,7 +117,7 @@ def test_policy_order_does_not_change_each_policy_seed_result(tmp_path: Path) ->
             output_dir=first_directory,
         )
     )
-    second_result = run_configured_experiment(
+    second_run = run_configured_experiment(
         ExperimentRunConfig(
             experiment="baseline",
             policies=("least_loaded", "random"),
@@ -122,16 +126,16 @@ def test_policy_order_does_not_change_each_policy_seed_result(tmp_path: Path) ->
         )
     )
 
-    assert [(trial.policy, trial.seed) for trial in first_result.trials] == [
+    assert [(trial.policy, trial.seed) for trial in first_run.trials] == [
         ("Random", 0),
         ("Least Loaded", 0),
     ]
-    assert [(trial.policy, trial.seed) for trial in second_result.trials] == [
+    assert [(trial.policy, trial.seed) for trial in second_run.trials] == [
         ("Least Loaded", 0),
         ("Random", 0),
     ]
-    assert _rows_by_policy_and_seed(first_directory) == _rows_by_policy_and_seed(
-        second_directory
+    assert _rows_by_policy_and_seed(first_run.run_dir) == _rows_by_policy_and_seed(
+        second_run.run_dir
     )
 
 
@@ -145,12 +149,12 @@ def test_configured_run_csvs_are_deterministic_across_output_directories(
         tmp_path / "second.json", second_directory
     )
 
-    run_configured_experiment(first_config)
-    run_configured_experiment(second_config)
+    first_run = run_configured_experiment(first_config)
+    second_run = run_configured_experiment(second_config)
 
     for filename in ("trial_metrics.csv", "summary_metrics.csv"):
-        assert (first_directory / filename).read_text(encoding="utf-8") == (
-            second_directory / filename
+        assert (first_run.run_dir / filename).read_text(encoding="utf-8") == (
+            second_run.run_dir / filename
         ).read_text(encoding="utf-8")
 
 
@@ -210,34 +214,42 @@ def test_serial_and_parallel_csvs_match_for_each_experiment_family(
         output_dir=parallel_directory,
     )
 
-    run_configured_experiment(serial_config, workers=1)
-    parallel_result = run_configured_experiment(parallel_config, workers=2)
+    serial_run = run_configured_experiment(serial_config, workers=1)
+    parallel_run = run_configured_experiment(parallel_config, workers=2)
 
-    assert [trial.seed for trial in parallel_result.trials] == [8, 3]
+    assert [trial.seed for trial in parallel_run.trials] == [8, 3]
     for filename in ("trial_metrics.csv", "summary_metrics.csv"):
-        assert (serial_directory / filename).read_bytes() == (
-            parallel_directory / filename
+        assert (serial_run.run_dir / filename).read_bytes() == (
+            parallel_run.run_dir / filename
         ).read_bytes()
 
 
 @requires_process_pool
 def test_worker_count_does_not_change_configured_csvs(tmp_path: Path) -> None:
-    directories = {workers: tmp_path / f"workers-{workers}" for workers in (1, 2, 4)}
-    for workers, output_dir in directories.items():
-        run_configured_experiment(
-            ExperimentRunConfig(
-                experiment="baseline",
-                policies=("ucb", "random"),
-                seeds=(8, 3, 20),
-                output_dir=output_dir,
-            ),
+    output_parent = tmp_path / "runs"
+    config = ExperimentRunConfig(
+        experiment="baseline",
+        policies=("ucb", "random"),
+        seeds=(8, 3, 20),
+        output_dir=output_parent,
+    )
+    completed_runs = {}
+    for workers in (1, 2, 4):
+        completed_runs[workers] = run_configured_experiment(
+            config,
             workers=workers,
         )
 
+    assert completed_runs[1].run_id != completed_runs[2].run_id
+    assert completed_runs[1].run_dir != completed_runs[2].run_dir
+    assert (completed_runs[1].run_dir / "config.json").read_bytes() == (
+        completed_runs[2].run_dir / "config.json"
+    ).read_bytes()
+
     for filename in ("trial_metrics.csv", "summary_metrics.csv"):
-        serial_bytes = (directories[1] / filename).read_bytes()
-        assert serial_bytes == (directories[2] / filename).read_bytes()
-        assert serial_bytes == (directories[4] / filename).read_bytes()
+        serial_bytes = (completed_runs[1].run_dir / filename).read_bytes()
+        assert serial_bytes == (completed_runs[2].run_dir / filename).read_bytes()
+        assert serial_bytes == (completed_runs[4].run_dir / filename).read_bytes()
 
 
 def test_restore_task_order_ignores_completion_order() -> None:
@@ -277,8 +289,7 @@ def test_parallel_trial_failure_has_context_and_writes_no_partial_csv(
     assert "experiment: baseline" in message
     assert "policy: not_a_policy" in message
     assert "seed: 7" in message
-    assert not (output_dir / "trial_metrics.csv").exists()
-    assert not (output_dir / "summary_metrics.csv").exists()
+    assert list(output_dir.iterdir()) == []
 
 
 @requires_process_pool

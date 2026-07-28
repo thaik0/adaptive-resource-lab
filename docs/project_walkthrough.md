@@ -48,18 +48,94 @@ Experiment definition
         ↓
 Run configuration
         ↓
-Experiment runner
+Execution: trials, aggregation, CSVs, plots
         ↓
-Simulator trials
+Immutable completed run
         ↓
-Metrics / plots
+Read-only comparison
 ```
+
+The order above has two complementary views. An **experiment definition** says
+what should happen: fixed servers, workload, policy behavior, and metrics. A
+**run** records one actual execution of that definition with selected policies,
+seeds, and worker count. Config-driven runs publish that record as a
+self-contained directory:
+
+```text
+runs/
+└── 20260728T183012Z_heterogeneous_7fa21c3d/
+    ├── config.json
+    ├── metadata.json
+    ├── trial_metrics.csv
+    ├── summary_metrics.csv
+    └── plots/
+```
+
+`output_dir` in a JSON run config names the parent `runs/` location, not a
+directory of files to overwrite. The configuration snapshot is normalized from
+the validated model, so changing the original JSON file later cannot change a
+completed run's record. Metadata captures execution-specific provenance such
+as UTC start/completion times, elapsed runtime, worker count, Python/platform
+details, and Git revision when available. It deliberately excludes personal
+machine identifiers.
+
+Run artifacts are staged in a hidden temporary directory under the configured
+parent:
+
+```text
+temporary directory
+        ↓ success
+final immutable-looking run directory
+```
+
+Workers execute trials only. The parent process restores deterministic task
+order, aggregates, writes CSVs, generates plots, writes metadata, and then
+renames the temporary directory into its final name. If any part fails, the
+temporary directory is cleaned up rather than leaving partial results that
+look valid. `trial_metrics.csv` and `summary_metrics.csv` remain deterministic
+scientific outputs for equivalent runs, including across worker counts;
+`metadata.json` is intentionally execution-specific because it contains the
+run ID, timestamps, and elapsed time.
+
+### Comparing historical runs
+
+Once a run is published, it is a historical record. The comparison command
+derives a report from two such records and never writes to, normalizes, or
+otherwise changes either source directory:
+
+```text
+experiment definition
+        ↓
+run config
+        ↓
+execution
+        ↓
+immutable completed run
+        ↓
+comparison
+```
+
+`arl compare <run-a> <run-b>` first validates each run's config snapshot,
+metadata, and two scientific CSVs. Runs from different experiment families are
+not directly comparable because their metric schemas differ. For matching
+families, the report compares common policies in Run A's configured order,
+lists policies present in only one run, shows key summary metrics, and adds
+provenance warnings for differences such as Git revision, dirty-state, Python
+version, policy set, or seed set. Worker count, timestamps, run IDs, and
+output locations are execution details rather than scientific incompatibilities.
+
+Trial-level comparisons pair rows by the stable `(policy, seed)` identity, not
+by their position in a CSV. A shared seed means both trials received the same
+deterministic stochastic stream, so the Run B minus Run A difference isolates
+the change between runs more directly than unrelated trial rows would. This is
+descriptive paired analysis only: the command does not claim statistical
+significance, calculate confidence intervals, or rerun experiments.
 
 Scenario builders in `baseline.py`, `regime_change.py`, and
 `heterogeneous.py` define what an experiment means: servers, workload,
 service-time changes, and canonical policy behavior. A JSON configuration only
 defines how one run should execute: the experiment identifier, selected policy
-identifiers, explicit trial seeds, and output directory. The runner validates
+identifiers, explicit trial seeds, and output parent. The runner validates
 those choices, maps them to the existing scenario functions, and leaves the
 simulator independent of both the CLI and configuration format.
 
@@ -307,6 +383,14 @@ predicted latency = (outstanding requests + 1) × optimistic contextual service 
 It selects the lowest predicted latency, breaking ties by server-list order.
 This preserves visible queue awareness: a LARGE request may use an idle Server
 1 instead of an overloaded LARGE-specialist Server 2.
+
+The policy originally kept these small statistics in readable tuple-key
+dictionaries such as `(server_id, workload_class)`. Profiling showed that
+constructing and hashing those keys dominated millions of hot-path operations,
+so its internal storage is now a server-sequence-by-workload-class list matrix.
+Copied diagnostics still use the same tuple-key dictionary format. This is a
+constant-factor Python interpreter optimization; it does not change the
+algorithm or its asymptotic complexity.
 
 The last formula is intentionally an approximation. A real FIFO queue can
 contain a mixture of SMALL, MEDIUM, and LARGE jobs, but the calculation treats

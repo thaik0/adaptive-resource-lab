@@ -5,9 +5,15 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 from pathlib import Path
-from time import perf_counter
 
 from .benchmark import BenchmarkConfigurationError, run_benchmark
+from .comparison import (
+    IncompatibleRunsError,
+    RunArtifactError,
+    compare_runs,
+    format_comparison,
+    load_run,
+)
 from .config import ConfigurationError, load_experiment_config
 from .profile_run import ProfileConfigurationError, run_profile
 from .runner import TrialExecutionError, run_configured_experiment
@@ -30,6 +36,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=1,
         help="number of process workers for independent trials (default: 1)",
     )
+    compare_parser = subparsers.add_parser(
+        "compare", help="read and compare two completed run directories"
+    )
+    compare_parser.add_argument("run_a", type=Path, help="first completed run directory")
+    compare_parser.add_argument("run_b", type=Path, help="second completed run directory")
     benchmark_parser = subparsers.add_parser(
         "benchmark", help="measure heterogeneous trial execution at fixed scales"
     )
@@ -77,6 +88,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error(str(error))
         return 0
 
+    if arguments.command == "compare":
+        try:
+            comparison = compare_runs(load_run(arguments.run_a), load_run(arguments.run_b))
+        except (RunArtifactError, IncompatibleRunsError) as error:
+            parser.error(str(error))
+        print(format_comparison(comparison))
+        return 0
+
     if arguments.command != "run":
         parser.error(f"unsupported command {arguments.command!r}")
 
@@ -85,16 +104,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ConfigurationError as error:
         parser.error(str(error))
 
-    started_at = perf_counter()
     try:
         result = run_configured_experiment(config, workers=arguments.workers)
     except TrialExecutionError as error:
         parser.error(str(error))
-    elapsed_seconds = perf_counter() - started_at
     print(
-        f"Completed {len(result.trials)} trials with {arguments.workers} worker(s) "
-        f"in {elapsed_seconds:.2f}s. {config.experiment}: "
-        f"{len(result.summaries)} policy/policies written to {config.output_dir}"
+        f"Completed {result.trial_count} trials with {arguments.workers} worker(s) "
+        f"in {result.elapsed_seconds:.2f}s.\nRun: {result.run_dir}"
     )
     return 0
 

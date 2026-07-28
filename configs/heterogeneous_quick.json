@@ -6,5 +6,5 @@
     "contextual_queue_aware_ucb"
   ],
   "seeds": [0, 1, 2],
-  "output_dir": "results/config_runs/heterogeneous_quick"
+  "output_dir": "runs"
 }

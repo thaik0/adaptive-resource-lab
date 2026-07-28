@@ -6,11 +6,19 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from multiprocessing import get_context
 from pathlib import Path
+from time import perf_counter
 from typing import TypeVar
 
 from . import baseline, heterogeneous, regime_change
 from .config import ExperimentRunConfig
 from .policy_registry import policy_display_name
+from .run_artifacts import (
+    collect_git_provenance,
+    stage_run_directory,
+    utc_timestamp,
+    write_config_snapshot,
+    write_metadata,
+)
 
 ExperimentResult = (
     baseline.ExperimentResult
@@ -47,6 +55,27 @@ class _CompletedTrial:
 
     task: TrialTask
     result: TrialResult
+
+
+@dataclass(frozen=True)
+class CompletedRun:
+    """One successfully published config-driven experiment run."""
+
+    run_id: str
+    run_dir: Path
+    trial_count: int
+    elapsed_seconds: float
+    experiment_result: ExperimentResult
+
+    @property
+    def trials(self) -> tuple[TrialResult, ...]:
+        """Expose immutable trial results for existing programmatic callers."""
+        return self.experiment_result.trials
+
+    @property
+    def summaries(self) -> tuple[object, ...]:
+        """Expose immutable aggregate summaries for existing programmatic callers."""
+        return self.experiment_result.summaries
 
 
 class TrialExecutionError(RuntimeError):
@@ -87,17 +116,54 @@ def build_trial_tasks(config: ExperimentRunConfig) -> tuple[TrialTask, ...]:
 
 def run_configured_experiment(
     config: ExperimentRunConfig, workers: int = 1
-) -> ExperimentResult:
+) -> CompletedRun:
     """Run one configured experiment without letting worker count affect results.
 
-    Workers receive only immutable task metadata.  Each worker calls the
+    Workers receive only immutable task metadata. Each worker calls the
     existing one-trial function, which builds its own policy, servers,
-    simulator, metric collector, and scenario workload.  The parent restores
-    config order before aggregating and writing the final artifacts.
+    simulator, metric collector, and scenario workload. The parent restores
+    config order, creates all artifacts in a temporary directory, and publishes
+    that directory only after every artifact succeeds.
     """
-    tasks = build_trial_tasks(config)
-    trial_results = execute_trial_tasks(tasks, workers)
-    return _aggregate_and_write(config, trial_results)
+    validate_worker_count(workers)
+    staged_run = stage_run_directory(config.output_dir, config.experiment)
+    started_at_utc = utc_timestamp()
+    started_at = perf_counter()
+    git_commit, git_dirty = collect_git_provenance()
+
+    try:
+        write_config_snapshot(config, staged_run.temporary_dir / "config.json")
+        tasks = build_trial_tasks(config)
+        trial_results = execute_trial_tasks(tasks, workers)
+        experiment_result = _aggregate_and_write(
+            config, trial_results, output_dir=staged_run.temporary_dir
+        )
+        elapsed_seconds = perf_counter() - started_at
+        completed_at_utc = utc_timestamp()
+        write_metadata(
+            staged_run.temporary_dir / "metadata.json",
+            run_id=staged_run.run_id,
+            config=config,
+            worker_count=workers,
+            trial_count=len(trial_results),
+            started_at_utc=started_at_utc,
+            completed_at_utc=completed_at_utc,
+            elapsed_seconds=elapsed_seconds,
+            git_commit=git_commit,
+            git_dirty=git_dirty,
+        )
+        run_dir = staged_run.publish()
+    except Exception:
+        staged_run.cleanup()
+        raise
+
+    return CompletedRun(
+        run_id=staged_run.run_id,
+        run_dir=run_dir,
+        trial_count=len(trial_results),
+        elapsed_seconds=elapsed_seconds,
+        experiment_result=experiment_result,
+    )
 
 
 def execute_trial_tasks(tasks: tuple[TrialTask, ...], workers: int) -> list[TrialResult]:
@@ -187,10 +253,10 @@ def _restore_task_order(
 
 
 def _aggregate_and_write(
-    config: ExperimentRunConfig, trial_results: list[TrialResult]
+    config: ExperimentRunConfig, trial_results: list[TrialResult], *, output_dir: Path
 ) -> ExperimentResult:
     """Aggregate and write only after every configured trial succeeded."""
-    output_dir = Path(config.output_dir)
+    output_dir = Path(output_dir)
 
     if config.experiment == "baseline":
         trials = _expect_trial_type(trial_results, baseline.TrialResult)
@@ -199,7 +265,7 @@ def _aggregate_and_write(
         baseline.write_summary_metrics_csv(summaries, output_dir / "summary_metrics.csv")
         from .plotting import create_baseline_plots
 
-        create_baseline_plots(summaries, output_dir)
+        create_baseline_plots(summaries, output_dir / "plots")
         return baseline.ExperimentResult(
             trials=tuple(trials), summaries=tuple(summaries)
         )
@@ -211,7 +277,7 @@ def _aggregate_and_write(
         regime_change.write_summary_metrics_csv(summaries, output_dir / "summary_metrics.csv")
         from .plotting import create_regime_change_plots
 
-        create_regime_change_plots(summaries, output_dir)
+        create_regime_change_plots(summaries, output_dir / "plots")
         return regime_change.ExperimentResult(
             trials=tuple(trials), summaries=tuple(summaries)
         )
@@ -225,7 +291,7 @@ def _aggregate_and_write(
         )
         from .plotting import create_heterogeneous_plots
 
-        create_heterogeneous_plots(summaries, output_dir)
+        create_heterogeneous_plots(summaries, output_dir / "plots")
         return heterogeneous.ExperimentResult(
             trials=tuple(trials), summaries=tuple(summaries)
         )

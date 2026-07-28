@@ -35,13 +35,19 @@ def test_run_command_loads_a_valid_config_and_prints_a_summary(
     def fake_runner(config: object, workers: int = 1) -> SimpleNamespace:
         captured_configs.append(config)
         assert workers == 1
-        return SimpleNamespace(trials=(object(),), summaries=(object(),))
+        return SimpleNamespace(
+            trial_count=1,
+            elapsed_seconds=0.25,
+            run_dir=tmp_path / "output" / "example-run",
+        )
 
     monkeypatch.setattr(cli, "run_configured_experiment", fake_runner)
 
     assert cli.main(["run", str(config_path)]) == 0
     assert len(captured_configs) == 1
-    assert "Completed 1 trials with 1 worker(s)" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "Completed 1 trials with 1 worker(s)" in output
+    assert "Run:" in output
 
 
 def test_workers_argument_is_forwarded_to_the_runner(
@@ -52,7 +58,11 @@ def test_workers_argument_is_forwarded_to_the_runner(
 
     def fake_runner(config: object, workers: int = 1) -> SimpleNamespace:
         captured_workers.append(workers)
-        return SimpleNamespace(trials=(object(),), summaries=(object(),))
+        return SimpleNamespace(
+            trial_count=1,
+            elapsed_seconds=0.25,
+            run_dir=tmp_path / "output" / "example-run",
+        )
 
     monkeypatch.setattr(cli, "run_configured_experiment", fake_runner)
 

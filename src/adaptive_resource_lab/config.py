@@ -22,7 +22,11 @@ class ConfigurationError(ValueError):
 
 @dataclass(frozen=True)
 class ExperimentRunConfig:
-    """Validated choices for one run of a canonical experiment."""
+    """Validated choices for one canonical run.
+
+    ``output_dir`` retains its JSON field name for schema compatibility, but
+    names the parent directory where this execution publishes one run folder.
+    """
 
     experiment: str
     policies: tuple[str, ...]
