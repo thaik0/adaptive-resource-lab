@@ -186,6 +186,22 @@ class ExperimentResult:
 
 
 @dataclass(frozen=True)
+class StressTrialResult:
+    """Minimal deterministic result returned by one stress-only trial.
+
+    Stress measurements intentionally avoid the canonical experiment's metric
+    aggregation and CSV schema.  The ordered IDs and routing counts are enough
+    for the benchmark to validate the larger pool without turning timing data
+    into a new scientific experiment output.
+    """
+
+    seed: int
+    request_count: int
+    server_ids: tuple[int, ...]
+    server_request_counts: tuple[int, ...]
+
+
+@dataclass(frozen=True)
 class _WorkloadMetrics:
     """Internal metrics derived from outcomes for one known workload class."""
 
@@ -238,6 +254,34 @@ def build_server_configs() -> list[ServerConfig]:
                 large=0.55,
             ),
         ),
+    ]
+
+
+def build_stress_server_configs(server_count: int) -> list[ServerConfig]:
+    """Build a deterministic larger pool by cycling canonical specialists.
+
+    This builder is deliberately separate from :func:`build_server_configs`:
+    canonical heterogeneous runs retain their explicit three-server definition
+    and associated deterministic outputs.  Larger pools repeat the existing
+    SMALL, MEDIUM, and LARGE specialization patterns in server-ID order.
+    """
+    if isinstance(server_count, bool) or not isinstance(server_count, int):
+        raise TypeError("server_count must be an integer")
+    if server_count < 1:
+        raise ValueError("server_count must be positive")
+
+    specialist_templates = build_server_configs()
+    return [
+        ServerConfig(
+            server_id=server_id,
+            mean_service_time=template.mean_service_time,
+            cost_per_request=template.cost_per_request,
+            failure_probability=template.failure_probability,
+            capacity=template.capacity,
+            workload_service_profile=template.workload_service_profile,
+        )
+        for server_id in range(server_count)
+        for template in (specialist_templates[server_id % len(specialist_templates)],)
     ]
 
 
@@ -360,6 +404,47 @@ def run_trial(
         ),
         large_server_2_requests=(
             class_metrics[WorkloadClass.LARGE].server_request_counts.get(2, 0)
+        ),
+    )
+
+
+def run_stress_trial(
+    policy_name: str,
+    seed: int,
+    *,
+    request_count: int,
+    server_count: int,
+    workload_seed: int = DEFAULT_WORKLOAD_SEED,
+) -> StressTrialResult:
+    """Run one larger-pool simulation and retain only routing validation data.
+
+    The workload is exactly the canonical scalable heterogeneous workload;
+    server count is the sole environmental variable.  This is intentionally
+    not a canonical experiment path and does not write experiment artifacts.
+    """
+    server_configs = build_stress_server_configs(server_count)
+    workload = build_requests(request_count, workload_seed=workload_seed)
+    outcomes = Simulator(
+        server_configs,
+        policy=build_heterogeneous_policy(policy_name),
+        seed=seed,
+    ).run(workload)
+    server_ids = tuple(config.server_id for config in server_configs)
+    routing_counts_by_id = {server_id: 0 for server_id in server_ids}
+    for outcome in outcomes:
+        try:
+            routing_counts_by_id[outcome.server_id] += 1
+        except KeyError as error:
+            raise RuntimeError(
+                f"stress trial routed to unknown server ID {outcome.server_id}"
+            ) from error
+
+    return StressTrialResult(
+        seed=seed,
+        request_count=request_count,
+        server_ids=server_ids,
+        server_request_counts=tuple(
+            routing_counts_by_id[server_id] for server_id in server_ids
         ),
     )
 

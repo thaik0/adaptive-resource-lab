@@ -70,8 +70,9 @@ def test_workers_argument_is_forwarded_to_the_runner(
     assert captured_workers == [2]
 
 
+@pytest.mark.parametrize("preset", ("quick", "stress"))
 def test_benchmark_command_forwards_the_selected_preset(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, preset: str
 ) -> None:
     captured_presets: list[str] = []
 
@@ -81,24 +82,28 @@ def test_benchmark_command_forwards_the_selected_preset(
 
     monkeypatch.setattr(cli, "run_benchmark", fake_benchmark)
 
-    assert cli.main(["benchmark", "--preset", "quick"]) == 0
-    assert captured_presets == ["quick"]
+    assert cli.main(["benchmark", "--preset", preset]) == 0
+    assert captured_presets == [preset]
 
 
 def test_profile_command_forwards_the_focused_workload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    captured_arguments: list[tuple[int, int]] = []
+    captured_arguments: list[tuple[int, int, int]] = []
 
-    def fake_profile(*, request_count: int, trial_count: int) -> object:
-        captured_arguments.append((request_count, trial_count))
+    def fake_profile(
+        *, request_count: int, trial_count: int, server_count: int
+    ) -> object:
+        captured_arguments.append((request_count, trial_count, server_count))
         return object()
 
     monkeypatch.setattr(cli, "run_profile", fake_profile)
 
-    assert cli.main(["profile", "--requests", "12", "--trials", "2"]) == 0
+    assert cli.main(
+        ["profile", "--requests", "12", "--trials", "2", "--servers", "10"]
+    ) == 0
     assert cli.main(["profile"]) == 0
-    assert captured_arguments == [(12, 2), (60_000, 20)]
+    assert captured_arguments == [(12, 2, 10), (60_000, 20, 3)]
 
 
 @pytest.mark.parametrize(
@@ -107,6 +112,7 @@ def test_profile_command_forwards_the_focused_workload(
         (["profile", "--requests", "0"], "at least 1"),
         (["profile", "--requests", "13"], "divisible by three"),
         (["profile", "--trials", "0"], "at least 1"),
+        (["profile", "--servers", "0"], "at least 1"),
     ],
 )
 def test_invalid_profile_inputs_exit_with_a_readable_parser_error(

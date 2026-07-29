@@ -898,6 +898,66 @@ def test_contextual_queue_aware_ucb_cold_starts_independently_by_workload_class(
     }
 
 
+def test_contextual_queue_aware_ucb_indexed_storage_supports_ten_arbitrary_server_ids() -> None:
+    server_ids = (90, 4, 81, 17, 63, 28, 55, 39, 72, 11)
+    servers = [
+        Server(ServerConfig(server_id, 1.0, 0.0, 0.0))
+        for server_id in server_ids
+    ]
+    policy = ContextualQueueAwareUCBPolicy(alpha=0.0)
+
+    request_id = 0
+    for workload_class in WorkloadClass:
+        selections = []
+        for _ in server_ids:
+            selections.append(
+                policy.select_server(
+                    _contextual_request(request_id, workload_class),
+                    servers,
+                    ForbiddenRng(),  # type: ignore[arg-type]
+                )
+            )
+            request_id += 1
+        assert selections == list(range(len(server_ids)))
+        for index, server_id in enumerate(server_ids):
+            policy.observe(
+                make_outcome(
+                    server_id,
+                    1.0 + index / 10,
+                    request_id=request_id - len(server_ids) + index,
+                )
+            )
+
+    expected_keys = {
+        (server_id, workload_class)
+        for server_id in server_ids
+        for workload_class in WorkloadClass
+    }
+    assert policy._server_ids == server_ids
+    assert policy._server_indexes_by_id == {
+        server_id: index for index, server_id in enumerate(server_ids)
+    }
+    assert len(policy._selection_counts) == len(server_ids)
+    assert len(policy._observation_counts) == len(server_ids)
+    assert all(len(row) == len(WorkloadClass) for row in policy._selection_counts)
+    assert policy.selection_counts.keys() == expected_keys
+    assert policy.observation_counts.keys() == expected_keys
+    assert policy.estimated_mean_service_times.keys() == expected_keys
+    assert all(value == 1 for value in policy.selection_counts.values())
+    assert all(value == 1 for value in policy.observation_counts.values())
+
+    policy.reset()
+
+    assert policy.selection_counts == {}
+    assert policy.observation_counts == {}
+    assert policy.select_server(
+        _contextual_request(100, WorkloadClass.SMALL),
+        servers,
+        ForbiddenRng(),  # type: ignore[arg-type]
+    ) == 0
+    assert policy._server_ids == server_ids
+
+
 def test_contextual_queue_aware_ucb_uses_deterministic_pending_feedback_fallback() -> None:
     policy = ContextualQueueAwareUCBPolicy()
     servers = make_servers(3)

@@ -201,6 +201,49 @@ process startup and coordination, and any remaining serial work still limits
 the end-to-end result. Benchmark numbers depend on the current machine and
 system load, so they guide profiling rather than establish a universal claim.
 
+### Stress larger resource pools
+
+The performance progression is now:
+
+```text
+benchmark -> profile -> optimize measured hot paths -> stress larger resource pools -> identify scaling bottleneck
+```
+
+`arl benchmark --preset stress` keeps the deterministic heterogeneous workload
+and Contextual Queue-Aware UCB, but varies both request count (6,000 and
+60,000) and server count (3, 10, 30, and 100). It runs 10 fixed-seed serial
+trials per configuration with three timing repetitions. The canonical
+three-server experiment is not replaced: stress pools are separate and cycle
+the existing SMALL-specialist, MEDIUM/generalist, and LARGE-specialist server
+profiles in deterministic ID order.
+
+The table reports minimum and mean time, requests/second, microseconds per
+request, and minimum-time slowdown relative to the three-server row at the
+same request count. It also shows the simple contextual-state size:
+`server count x 3 workload classes`. Timing CSVs go only to ignored local
+`benchmarks/results/stress_results.csv`; they are not scientific experiment
+artifacts.
+
+Why server count matters is straightforward. With three servers, one request
+scores three candidates. With 100 servers, that same request may need to score
+100 candidates, while the simulator also refreshes visible queue state for the
+larger pool. The existing selection path suggests that candidate work may grow
+with both requests and candidates, but the stress benchmark measures whether
+that expectation is actually visible on a machine. It does not claim a
+theoretical complexity result from the table alone.
+
+For a focused large-pool call breakdown, the existing profile command accepts
+the same deterministic server-count extension:
+
+```bash
+arl profile --requests 60000 --trials 1 --servers 100
+```
+
+This profile remains a measurement tool. It helps answer whether policy
+candidate evaluation, queue-state refresh, or another simulator component has
+become the dominant cost before any further optimization or systems-language
+decision is made.
+
 ### Benchmarking versus profiling
 
 Benchmarking asks, **"How fast is the system?"** The benchmark command compares

@@ -170,6 +170,7 @@ normal aggregation, CSV artifacts, or plots.
 ```bash
 arl benchmark --preset quick
 arl benchmark --preset full
+arl benchmark --preset stress
 # or
 python -m adaptive_resource_lab benchmark --preset quick
 ```
@@ -185,6 +186,16 @@ interruptions. Measurements overwrite
 
 Benchmark numbers depend on the machine and current system load; they are
 evidence for future profiling, not universal performance claims.
+
+`stress` is a separate serial scaling measurement: it runs 10 fixed-seed
+Contextual Queue-Aware UCB trials at 6,000 and 60,000 requests, with 3, 10,
+30, and 100 deterministic heterogeneous servers and three timing repetitions.
+The workload remains balanced across SMALL / MEDIUM / LARGE requests; only the
+resource-pool size changes. Its compact table reports per-request time,
+requests/second, and each server count's minimum-time slowdown relative to the
+three-server row for the same request count. Results overwrite the ignored
+`benchmarks/results/stress_results.csv`; they are not merged into scientific
+experiment outputs.
 
 ### Serial profiling
 
@@ -205,6 +216,8 @@ available when checking the workflow:
 
 ```bash
 arl profile --requests 600 --trials 2
+# inspect candidate scoring with a larger generated pool
+arl profile --requests 60000 --trials 1 --servers 100
 ```
 
 Raw `cProfile` data and a readable `pstats` summary are written to the ignored

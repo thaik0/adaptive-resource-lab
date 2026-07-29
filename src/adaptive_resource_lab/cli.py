@@ -47,7 +47,7 @@ def build_parser() -> argparse.ArgumentParser:
     benchmark_parser.add_argument(
         "--preset",
         default="quick",
-        help="fixed benchmark preset to run: quick (default) or full",
+        help="fixed benchmark preset to run: quick (default), full, or stress",
     )
     profile_parser = subparsers.add_parser(
         "profile", help="profile serial heterogeneous trial execution"
@@ -63,6 +63,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=_positive_profile_value,
         default=20,
         help="serial trials to profile (default: 20)",
+    )
+    profile_parser.add_argument(
+        "--servers",
+        type=_positive_profile_value,
+        default=3,
+        help="deterministic heterogeneous servers per trial (default: 3)",
     )
     return parser
 
@@ -83,6 +89,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             run_profile(
                 request_count=arguments.requests,
                 trial_count=arguments.trials,
+                server_count=arguments.servers,
             )
         except ProfileConfigurationError as error:
             parser.error(str(error))

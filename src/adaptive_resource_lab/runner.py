@@ -26,7 +26,10 @@ ExperimentResult = (
     | heterogeneous.ExperimentResult
 )
 TrialResult = (
-    baseline.TrialResult | regime_change.TrialResult | heterogeneous.TrialResult
+    baseline.TrialResult
+    | regime_change.TrialResult
+    | heterogeneous.TrialResult
+    | heterogeneous.StressTrialResult
 )
 T = TypeVar("T", bound=TrialResult)
 
@@ -35,9 +38,9 @@ T = TypeVar("T", bound=TrialResult)
 class TrialTask:
     """One independent trial and its requested presentation order.
 
-    ``request_count`` and ``workload_seed`` are internal workload overrides
-    used by the performance benchmark.  Configured experiment tasks leave
-    both fields as ``None``, preserving the scenario's canonical defaults.
+    ``request_count``, ``workload_seed``, and ``server_count`` are internal
+    overrides used by the performance benchmark. Configured experiment tasks
+    leave them as ``None``, preserving every scenario's canonical defaults.
     """
 
     experiment: str
@@ -47,6 +50,7 @@ class TrialTask:
     seed_order: int
     request_count: int | None = None
     workload_seed: int | None = None
+    server_count: int | None = None
 
 
 @dataclass(frozen=True)
@@ -233,6 +237,18 @@ def _run_trial_task(task: TrialTask) -> _CompletedTrial:
             heterogeneous_arguments["workload_seed"] = task.workload_seed
         result = heterogeneous.run_trial(
             policy_name, task.seed, trial=task.seed_order, **heterogeneous_arguments
+        )
+    elif task.experiment == "heterogeneous_stress":
+        if task.request_count is None or task.workload_seed is None:
+            raise ValueError("stress trials require request_count and workload_seed")
+        if task.server_count is None:
+            raise ValueError("stress trials require server_count")
+        result = heterogeneous.run_stress_trial(
+            policy_name,
+            task.seed,
+            request_count=task.request_count,
+            server_count=task.server_count,
+            workload_seed=task.workload_seed,
         )
     else:
         raise ValueError(f"unsupported experiment {task.experiment!r}")
