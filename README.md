@@ -9,6 +9,15 @@ stationary, changing, and heterogeneous workloads. Python owns the complete
 scientific model. An optional C++17/pybind11 extension accelerates only the
 exact candidate-scoring loop used by Contextual Queue-Aware UCB.
 
+## Tech stack
+
+- **Python 3.11+:** simulator, policies, experiments, CLI, and multiprocessing
+- **C++17 + pybind11:** optional stateless candidate-scoring acceleration
+- **Matplotlib:** experiment visualizations
+- **pytest:** deterministic, parity, artifact, and integration testing
+- **setuptools / pyproject.toml:** packaging and optional native build
+- **Standard library:** `heapq`, `concurrent.futures`, `multiprocessing`, `cProfile`, CSV, and JSON tooling
+
 ## Why?
 
 A technical example is GPU inference routing. A cluster may contain different
