@@ -1171,13 +1171,6 @@ def test_contextual_queue_aware_ucb_uncertainty_uses_only_current_context() -> N
     servers[1].state.queued_requests = 0
     servers[2].state.queued_requests = 0
 
-    total_small_observations = sum(
-        policy.observation_counts[(server_id, WorkloadClass.SMALL)]
-        for server_id in range(3)
-    )
-    optimistic_before = policy._optimistic_service_time(
-        1, WorkloadClass.SMALL, total_small_observations
-    )
     _warm_contextual_policy(
         policy,
         servers,
@@ -1185,11 +1178,7 @@ def test_contextual_queue_aware_ucb_uncertainty_uses_only_current_context() -> N
         (4.0, 4.0, 4.0),
         request_id_start=20,
     )
-    optimistic_after = policy._optimistic_service_time(
-        1, WorkloadClass.SMALL, total_small_observations
-    )
 
-    assert optimistic_before == optimistic_after
     assert policy.select_server(
         _contextual_request(30, WorkloadClass.SMALL),
         servers,

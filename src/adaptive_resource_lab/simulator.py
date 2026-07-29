@@ -1,4 +1,4 @@
-"""Orchestration for the first resource-allocation simulator."""
+"""Deterministic event-driven resource-allocation simulation."""
 
 from __future__ import annotations
 

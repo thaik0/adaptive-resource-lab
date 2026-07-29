@@ -255,9 +255,10 @@ def test_refresh_state_tracks_completion_boundaries_and_promotes_queued_work() -
     assert server.next_available_time == next_available_time
 
 
-def test_refresh_state_rejects_negative_times() -> None:
+@pytest.mark.parametrize("current_time", (-0.1, float("nan"), float("inf")))
+def test_refresh_state_rejects_invalid_times(current_time: float) -> None:
     with pytest.raises(ValueError, match="current_time"):
-        make_server().refresh_state(-0.1)
+        make_server().refresh_state(current_time)
 
 
 def test_complete_one_updates_only_visible_load() -> None:

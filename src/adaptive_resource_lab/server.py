@@ -56,8 +56,8 @@ class Server:
         request is queued. Requests completing at ``current_time`` are no
         longer outstanding.
         """
-        if current_time < 0:
-            raise ValueError("current_time must be nonnegative")
+        if not isfinite(current_time) or current_time < 0:
+            raise ValueError("current_time must be finite and nonnegative")
 
         while (
             self._pending_completion_times

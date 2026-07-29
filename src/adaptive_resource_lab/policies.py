@@ -761,37 +761,6 @@ class ContextualQueueAwareUCBPolicy:
             return 2
         raise TypeError("workload_class must be a WorkloadClass")
 
-    def _predicted_latency(
-        self,
-        server_id: int,
-        workload_class: WorkloadClass,
-        outstanding_requests: int,
-        total_context_observations: int,
-    ) -> float:
-        """Estimate FIFO latency by treating queued work as the current class."""
-        return (outstanding_requests + 1) * self._optimistic_service_time(
-            server_id, workload_class, total_context_observations
-        )
-
-    def _optimistic_service_time(
-        self,
-        server_id: int,
-        workload_class: WorkloadClass,
-        total_context_observations: int,
-    ) -> float:
-        """Return a positive contextual lower-confidence service-time estimate."""
-        server_index = self._server_indexes_by_id[server_id]
-        workload_index = self._workload_index(workload_class)
-        observation_count = self._observation_counts[workload_index][server_index]
-        mean_service_time = self._estimated_mean_service_times[workload_index][
-            server_index
-        ]
-        bonus = self.alpha * sqrt(
-            2.0 * log(total_context_observations) / observation_count
-        )
-        return max(mean_service_time - bonus, self._MINIMUM_SERVICE_TIME)
-
-
 class SlidingWindowUCBPolicy:
     """Learn service speed with UCB scores over recent completion feedback.
 

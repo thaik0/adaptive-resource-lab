@@ -151,7 +151,7 @@ def test_help_and_missing_config_argument_exit_cleanly(
     with pytest.raises(SystemExit) as help_error:
         cli.main(["--help"])
     assert help_error.value.code == 0
-    assert "Run a canonical Adaptive Resource Lab experiment" in capsys.readouterr().out
+    assert "Run, compare, benchmark, or profile" in capsys.readouterr().out
 
     with pytest.raises(SystemExit) as argument_error:
         cli.main(["run"])

@@ -1,4 +1,4 @@
-"""Command-line interface for config-driven canonical experiment runs."""
+"""Command-line interface for experiments and local analysis tools."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ def build_parser() -> argparse.ArgumentParser:
     """Build the small standard-library command-line parser."""
     parser = argparse.ArgumentParser(
         prog="arl",
-        description="Run a canonical Adaptive Resource Lab experiment from JSON.",
+        description="Run, compare, benchmark, or profile Adaptive Resource Lab experiments.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
     run_parser = subparsers.add_parser(
@@ -47,6 +47,7 @@ def build_parser() -> argparse.ArgumentParser:
     benchmark_parser.add_argument(
         "--preset",
         default="quick",
+        metavar="{quick,full,stress}",
         help="fixed benchmark preset to run: quick (default), full, or stress",
     )
     profile_parser = subparsers.add_parser(

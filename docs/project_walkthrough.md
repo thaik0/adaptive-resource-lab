@@ -1,70 +1,375 @@
-# Adaptive Resource Lab walkthrough
+# Technical Walkthrough
 
-## TLDR (one paragraph)
+Adaptive Resource Lab is a deterministic simulator for adaptive request
+routing. It studies a deceptively difficult systems decision: which constrained
+resource should receive a request when service speed is unknown, queues are
+changing, and the result of a decision is not observable until later?
 
-Adaptive Resource Lab is a small, deterministic simulator for a systems
-decision. When a request arrives, which constrained resource should receive
-it? It routes work to capacity-one servers with different service speeds,
-costs, and failure probabilities. The project is interesting because choosing
-the locally fast *looking* server can build a long queue, and a learning policy
-does not see a decision's result until the request completes. It compares
-simple routing rules in a stable environment, after a hidden service-time
-regime change, and when server quality depends on workload type.
+This document describes the final architecture first, then explains the
+measurements and decisions that produced it.
 
-## Main components
+## Problem model
 
-- `Request` holds information present at arrival: an ID, arrival time, optional
-  size, priority, and Service Level Agreement (SLA) fields, plus an observable
-  `WorkloadClass`. Policies do not use priority or SLA; Contextual Queue-Aware
-  UCB uses the class while the original policies ignore it.
-- `ServerConfig` is immutable server configuration: ID, mean service time,
-  cost per request, failure probability, capacity, and optionally an immutable
-  three-class workload service profile. The simulator currently accepts
-  capacity `1` only.
-- `ServerState` is the policy-visible snapshot: active work, queued work, and
-  completion/failure counters. It does not reveal the hidden service-time mean.
-- `RequestOutcome` records actual start, queue delay, sampled service time,
-  completion, cost, and success. Its `start_time` is when service begins, not
-  when the request arrived.
-- `Server` owns one FIFO queue and samples service time and success for new
-  assignments.
-- `Simulator` orders arrivals, delivers delayed feedback, applies hidden
-  environment changes, advances visible queues from completion events, and
-  calls a routing policy.
-- Routing policies choose a server index from visible server state. Learning
-  policies update only from completed `RequestOutcome` values.
-- `MetricsCollector` records streaming outcomes and produces latency, queue,
-  service-time, cost, failure, and server-use summaries.
-- Experiment modules construct three fixed scenarios, repeat deterministic
-  trials, aggregate metrics, and write CSVs. `plotting.py` only turns those
-  summaries into PNG charts.
+A `Request` arrives with a stable ID, arrival time, size multiplier, and an
+observable workload class. Priority and SLA fields exist in the model but do
+not affect the current policies. Workload classes are the fixed categorical
+values `SMALL`, `MEDIUM`, and `LARGE`.
 
-## Config-driven orchestration
+A `ServerConfig` contains immutable environment parameters:
 
-The command-line runner adds a small layer around the existing experiment
-modules:
+- server ID;
+- mean service time or a three-class service profile;
+- cost per request;
+- failure probability; and
+- capacity, currently required to equal one.
+
+The policy does not receive those hidden service parameters. It sees only each
+server's `ServerState`: active work, queued work, and completed/failed outcome
+counters.
+
+For a capacity-one FIFO server:
 
 ```text
-Experiment definition
-        ↓
-Run configuration
-        ↓
-Execution: trials, aggregation, CSVs, plots
-        ↓
-Immutable completed run
-        ↓
-Read-only comparison
+start time      = max(arrival time, next available time)
+queue delay     = start time - arrival time
+completion time = start time + sampled service time
+total latency   = queue delay + service time
 ```
 
-The order above has two complementary views. An **experiment definition** says
-what should happen: fixed servers, workload, policy behavior, and metrics. A
-**run** records one actual execution of that definition with selected policies,
-seeds, and worker count. Config-driven runs publish that record as a
-self-contained directory:
+Service time is sampled from an exponential distribution. Success is sampled
+from the configured failure probability. Both use the simulator's dedicated
+seeded `random.Random` instance, so a fixed trial seed and request sequence
+produce a fixed outcome sequence.
+
+A `RequestOutcome` records the selected server, actual start and completion
+times, queue delay, service time, cost, and success. Metrics may record that
+fully determined outcome immediately, but a learning policy cannot observe its
+service time until the completion becomes due. This delayed-feedback boundary
+is fundamental to the experiment.
+
+## Final architecture
+
+```text
+Config file / CLI
+        |
+        v
+      Runner
+        |
+        +----------------------> spawned trial workers
+        |                        fresh Python state per trial
+        |                                  |
+        |                                  v
+        |                    +---------------------------+
+        |                    |         Simulator         |
+        |                    | arrivals and event order  |
+        |                    +------+---------------+----+
+        |                           |               |
+        |                 completion-event heap     |
+        |                           |               v
+        |                           |         Routing policy
+        |                           |               |
+        |                           v               | explicit opt-in
+        |                     Python Servers        v
+        |                     mutable FIFO state  C++17 scorer
+        |                                           stateless
+        v
+ Parent-side aggregation, metrics, CSVs, and plots
+        |
+        v
+ Atomically published run directory
+        |
+        v
+ Read-only run comparison
+```
+
+The ownership boundaries are deliberately concrete:
+
+| Responsibility | Owner |
+| --- | --- |
+| Request and outcome validation | `models.py` |
+| Mutable FIFO state and service sampling | `server.py` |
+| Arrival, completion, feedback, and regime-change ordering | `simulator.py` |
+| Routing decisions and learned estimates | `policies.py` |
+| Scenario construction and scientific aggregation | `baseline.py`, `regime_change.py`, `heterogeneous.py` |
+| Deterministic serial/process execution | `runner.py` |
+| Run staging, provenance, and publication | `run_artifacts.py` |
+| Historical artifact validation and comparison | `comparison.py` |
+| Timing and profiling | `benchmark.py`, `profile_run.py`, `native_benchmark.py` |
+| Optional exact numeric scoring | `native.py`, `native/selection.cpp` |
+
+Python remains authoritative for every scientific behavior. The native
+extension has no simulator, request, server, policy object, completion queue,
+or retained mutable state.
+
+## Simulator architecture
+
+### Per-arrival order
+
+`Simulator.run` sorts requests by arrival time with Python's stable sort.
+For each arrival it performs this exact sequence:
+
+1. deliver policy feedback for outcomes completing at or before the arrival;
+2. apply hidden service-time changes due at or before the arrival;
+3. advance policy-visible server load for completions due at or before the
+   arrival;
+4. ask the policy for a server sequence index;
+5. assign and sample the request on that server;
+6. record the complete outcome in the optional metrics collector;
+7. schedule separate feedback and visible-completion events.
+
+At the end of the request stream, all remaining feedback is delivered in
+completion order. Returned outcomes remain in stable arrival order.
+
+The ordering at equal timestamps is intentional. A service-time change at an
+arrival affects that new assignment. A completion at an arrival is no longer
+outstanding for routing. A monotonic insertion sequence in each heap prevents
+equal-time events from requiring comparisons between outcomes or server
+objects.
+
+### Mutable server state
+
+Each `Server` owns:
+
+- the immutable `ServerConfig` reference;
+- policy-visible `ServerState`;
+- `next_available_time`;
+- its FIFO sequence of pending completion times;
+- current outstanding-request count; and
+- the hidden scalar mean used for future non-contextual samples.
+
+An assignment directly updates visible active/queued counts. The simulator
+later calls `complete_one` only for the server named by a due completion event.
+`Server.refresh_state` remains as a defensive standalone API for callers that
+use `Server.process` without the simulator. Production simulation does not poll
+it.
+
+The duplicate-looking local completion deque and simulator completion heap
+serve different purposes. The heap finds the next changed server globally.
+The server deque preserves that server's FIFO invariant and supports direct
+standalone refresh. Neither owns learning feedback.
+
+### Delayed feedback
+
+Queue visibility and learning feedback both become due at completion time, but
+they are separate concepts:
+
+- completion advancement changes active and queued counts;
+- policy observation changes learned statistics.
+
+During a burst, a policy may route many requests before observing any result.
+Learning policies therefore distinguish immediate assignment counts from
+completed observation counts. Contextual Queue-Aware UCB additionally stores
+`request_id -> workload class` until that request's feedback arrives.
+
+### Reset and determinism
+
+Every `run` reconstructs the simulator RNG from its seed, resets every internal
+server, resets the service-change cursor, and calls a policy's `reset` method
+when present. The simulator constructs fresh internal servers even if callers
+provide `Server` instances. Repeated runs therefore do not inherit queue,
+random, or learned state.
+
+Determinism depends on preserving:
+
+- request ordering;
+- policy and server sequence order;
+- strict tie-breaking rules;
+- random draw order;
+- feedback and completion ordering;
+- config policy/seed order before aggregation; and
+- stable CSV field order and line endings.
+
+## Policies and learning progression
+
+Every policy implements the small `RoutingPolicy` protocol:
+
+```text
+select_server(request, servers, rng) -> server sequence index
+observe(outcome) -> None
+```
+
+Policies return a sequence index, not a public server ID. Built-in policies
+never inspect hidden service parameters.
+
+### Fixed and visible-state policies
+
+**Random** samples a uniform server index.
+
+**Round Robin** cycles deterministically through server sequence order and
+resets its cursor between runs.
+
+**Least Loaded** chooses the smallest
+`active_requests + queued_requests`, breaking ties by server sequence.
+
+These policies establish useful baselines: assignment balance, live congestion,
+and random routing are different signals.
+
+### Epsilon-greedy and UCB
+
+Epsilon-greedy learns each server's mean service time incrementally:
+
+```text
+new mean = old mean + (service time - old mean) / new observation count
+```
+
+After cold start it explores uniformly with probability `0.1`; otherwise it
+chooses the lowest learned mean.
+
+UCB treats lower service time as greater reward:
+
+```text
+score_i =
+  -estimated mean service time_i
+  + alpha * sqrt(2 * log(total observations) / observations_i)
+```
+
+It selects the largest score. The uncertainty bonus causes deliberate
+exploration of less-observed servers. Canonical experiments use `alpha=1.0`.
+
+Both policies are queue-blind. Learning that one server is intrinsically fast
+can cause them to send it enough work that queue delay dominates total
+latency.
+
+### Sliding-Window UCB
+
+Sliding-Window UCB uses the most recent 50 completed outcomes globally. A new
+completion evicts the globally oldest observation, even when it belongs to a
+different server. Pending assignment counts prevent a server with in-flight
+cold-start work from being treated as completely unexplored.
+
+The window can forget stale pre-change evidence, but estimates are noisier and
+the decision still ignores visible queue load.
+
+### Queue-Aware UCB
+
+Queue-Aware UCB keeps the same completed-outcome estimates and uncertainty
+bonus, then predicts the FIFO latency of one additional assignment:
+
+```text
+optimistic service time_i =
+  max(estimated mean_i - uncertainty bonus_i, 1e-9)
+
+predicted latency_i =
+  (visible outstanding requests_i + 1) * optimistic service time_i
+```
+
+It selects the smallest predicted latency and breaks ties by sequence order.
+The `1e-9` floor prevents a large uncertainty bonus from creating a zero or
+negative duration estimate.
+
+This is a heuristic, not an exact completion-time prediction, but it combines
+learned speed with the congestion created by earlier choices.
+
+## Heterogeneous and contextual learning
+
+The heterogeneous scenario gives every server a hidden service profile:
+
+| Server | SMALL | MEDIUM | LARGE | Role |
+| --- | ---: | ---: | ---: | --- |
+| 0 | 0.45 | 1.00 | 2.20 | SMALL specialist |
+| 1 | 0.90 | 0.65 | 1.10 | MEDIUM specialist/generalist |
+| 2 | 1.60 | 1.00 | 0.55 | LARGE specialist |
+
+The workload contains exactly 200 requests of each class. Their class list is
+shuffled once with `random.Random(2026)` before arrival times are assigned at
+0.4-unit intervals. Every policy and trial sees that same class order. Trial
+seeds affect service and failure draws, not workload composition.
+
+Non-contextual learners maintain:
+
+```text
+mean service time[server]
+```
+
+That representation cannot express that one server is good for SMALL work and
+bad for LARGE work. Contextual Queue-Aware UCB instead maintains:
+
+```text
+mean service time[workload class][server sequence index]
+observation count[workload class][server sequence index]
+assignment count[workload class][server sequence index]
+```
+
+For the current class `c`:
+
+```text
+bonus_i,c = alpha * sqrt(2 * log(total observations_c) / observations_i,c)
+optimistic_i,c = max(mean_i,c - bonus_i,c, 1e-9)
+score_i,c = (visible outstanding_i + 1) * optimistic_i,c
+```
+
+The lowest score wins, with strict first-index tie-breaking. Each class has an
+independent deterministic cold start. If all first assignments for a class are
+still pending, unobserved pairs rotate by fewest contextual assignments and
+then sequence order.
+
+Context-major lists replaced earlier tuple-key dictionaries on the hot path
+after profiling showed repeated tuple construction and enum hashing. Copied
+diagnostic properties still expose readable `(server_id, workload_class)`
+mappings. This changed representation, not the algorithm.
+
+The queue term approximates all outstanding work using the current request's
+class-specific service estimate. A real FIFO queue may mix classes. Tracking
+queue composition would be a different model, so the approximation remains
+explicit.
+
+## Experiment infrastructure
+
+### Canonical scenarios and configs
+
+Scenario modules define servers, requests, policy defaults, metrics, and CSV
+schemas. A JSON config does not redefine those scientific inputs. It selects:
+
+- experiment family;
+- stable policy identifiers;
+- explicit unique seeds; and
+- an output parent directory.
+
+`policy_registry.py` is the single explicit mapping from config-safe identifiers
+to display names and fresh policy factories.
+
+The CLI exposes four surfaces:
+
+```text
+arl run <config> [--workers N]
+arl compare <run-a> <run-b>
+arl benchmark --preset {quick,full,stress}
+arl profile [--requests N] [--trials N] [--servers N]
+```
+
+`python -m adaptive_resource_lab` supports the same interface.
+
+### Deterministic trial workers
+
+Configured work is decomposed into immutable `TrialTask` values in
+policy-major, seed-minor order. With one worker, tasks run serially. With more
+workers, a `ProcessPoolExecutor` uses the explicit `spawn` context.
+
+```text
+policy A / seed 0 ----\
+policy A / seed 1 -----+--> independent worker completion order
+policy B / seed 0 -----+              |
+policy B / seed 1 ----/               v
+                               deterministic task sort
+                                        |
+                                        v
+                              aggregation and artifacts
+```
+
+Each worker builds fresh policy, server, simulator, metrics, and workload
+state. Workers return immutable trial metrics and never write normal run
+artifacts. The parent restores configured order before floating-point
+aggregation, CSV writing, and plotting. This is why changing worker count
+cannot change scientific output.
+
+### Run artifacts and comparison
+
+A config-driven run stages all artifacts in a hidden temporary sibling
+directory:
 
 ```text
 runs/
-└── 20260728T183012Z_heterogeneous_7fa21c3d/
+└── <run-id>/
     ├── config.json
     ├── metadata.json
     ├── trial_metrics.csv
@@ -72,776 +377,303 @@ runs/
     └── plots/
 ```
 
-`output_dir` in a JSON run config names the parent `runs/` location, not a
-directory of files to overwrite. The configuration snapshot is normalized from
-the validated model, so changing the original JSON file later cannot change a
-completed run's record. Metadata captures execution-specific provenance such
-as UTC start/completion times, elapsed runtime, worker count, Python/platform
-details, and Git revision when available. It deliberately excludes personal
-machine identifiers.
+`config.json` is the normalized validated input. `metadata.json` records UTC
+timestamps, elapsed time, worker/trial counts, Python/platform details, and Git
+revision/dirty state when available. It omits personal machine identifiers.
 
-Run artifacts are staged in a hidden temporary directory under the configured
-parent:
+Only after trials, aggregation, CSVs, plots, and metadata all succeed does the
+parent atomically rename the staging directory to its final run ID. Failure
+cleans the unpublished directory, so partial work does not resemble a completed
+run.
 
-```text
-temporary directory
-        ↓ success
-final immutable-looking run directory
-```
+Comparison is read-only. It validates both run directories, rejects different
+experiment families, reports shared and unique policies, highlights provenance
+differences, and compares shared metrics. Trial deltas pair by `(policy, seed)`
+identity rather than row position. They are descriptive paired differences,
+not significance tests.
 
-Workers execute trials only. The parent process restores deterministic task
-order, aggregates, writes CSVs, generates plots, writes metadata, and then
-renames the temporary directory into its final name. If any part fails, the
-temporary directory is cleaned up rather than leaving partial results that
-look valid. `trial_metrics.csv` and `summary_metrics.csv` remain deterministic
-scientific outputs for equivalent runs, including across worker counts;
-`metadata.json` is intentionally execution-specific because it contains the
-run ID, timestamps, and elapsed time.
+## Scaling investigation
 
-### Comparing historical runs
+Performance work was driven by fixed measurements rather than by changing the
+scientific workload.
 
-Once a run is published, it is a historical record. The comparison command
-derives a report from two such records and never writes to, normalizes, or
-otherwise changes either source directory:
+### Multiprocessing benchmark
+
+The `quick` and `full` presets measure the same contextual heterogeneous trial
+path at larger request counts and worker counts. The timed region includes task
+execution and ordered collection, but excludes normal plot and artifact
+generation.
 
 ```text
-experiment definition
-        ↓
-run config
-        ↓
-execution
-        ↓
-immutable completed run
-        ↓
-comparison
-```
-
-`arl compare <run-a> <run-b>` first validates each run's config snapshot,
-metadata, and two scientific CSVs. Runs from different experiment families are
-not directly comparable because their metric schemas differ. For matching
-families, the report compares common policies in Run A's configured order,
-lists policies present in only one run, shows key summary metrics, and adds
-provenance warnings for differences such as Git revision, dirty-state, Python
-version, policy set, or seed set. Worker count, timestamps, run IDs, and
-output locations are execution details rather than scientific incompatibilities.
-
-Trial-level comparisons pair rows by the stable `(policy, seed)` identity, not
-by their position in a CSV. A shared seed means both trials received the same
-deterministic stochastic stream, so the Run B minus Run A difference isolates
-the change between runs more directly than unrelated trial rows would. This is
-descriptive paired analysis only: the command does not claim statistical
-significance, calculate confidence intervals, or rerun experiments.
-
-Scenario builders in `baseline.py`, `regime_change.py`, and
-`heterogeneous.py` define what an experiment means: servers, workload,
-service-time changes, and canonical policy behavior. A JSON configuration only
-defines how one run should execute: the experiment identifier, selected policy
-identifiers, explicit trial seeds, and output parent. The runner validates
-those choices, maps them to the existing scenario functions, and leaves the
-simulator independent of both the CLI and configuration format.
-
-### Phase II parallel trial execution
-
-Configured runs accept `--workers N` (default `1`) to execute independent
-policy/seed trials in separate processes:
-
-```text
-Config
-  ↓
-Trial tasks
-  ├─ policy A / seed 0 ─→ worker
-  ├─ policy A / seed 1 ─→ worker
-  ├─ policy B / seed 0 ─→ worker
-  └─ policy B / seed 1 ─→ worker
-                          ↓
-                    unordered finishes
-                          ↓
-                  deterministic sort
-                          ↓
-                   aggregation / output
-```
-
-Execution order is allowed to be nondeterministic, but experiment semantics
-and output order are deterministic. A task carries the requested policy and
-seed ordering, so finished trial results are sorted back into that order before
-any floating-point aggregation or artifact writing. Each worker constructs
-fresh policy, server, simulator, metrics, and scenario state locally; only
-simple task metadata goes into the process and immutable trial metrics return
-to the parent. The parent alone writes CSVs and plots after every trial has
-succeeded.
-
-### Why the first parallel timing was modest
-
-The first full baseline measurements were approximately `0.69s` with one
-worker and `0.51s` with four workers. That is a real reduction, but it is far
-from four times faster because each canonical trial is small. Starting Python
-processes, importing worker code, serializing task metadata and returned
-metrics, and coordinating completed tasks all have fixed costs. Aggregation,
-CSV output, and plotting also remain parent-side serial work in a configured
-run. Those fixed and serial portions take up a larger share of a short job
-than they do of a longer one.
-
-The benchmark command separates core trial execution from those normal output
-steps. It runs the balanced heterogeneous workload with Contextual Queue-Aware
-UCB at 600, 6,000, and (in the full preset) 60,000 requests, with one, two,
-and four workers. The same deterministic task executor is used in every case,
-but benchmark output is limited to machine-dependent timing rows rather than
-normal experiment artifacts.
-
-Two useful, intuitive measurements are:
-
-```text
-speedup = serial time / parallel time
+speedup = serial minimum time / parallel minimum time
 parallel efficiency = speedup / worker count
 ```
 
-For example, a four-worker result with `3.2x` speedup has `0.8` (80%) parallel
-efficiency. Parallelism does not automatically make a program N times faster
-with N workers: it needs enough independent simulation work to amortize
-process startup and coordination, and any remaining serial work still limits
-the end-to-end result. Benchmark numbers depend on the current machine and
-system load, so they guide profiling rather than establish a universal claim.
+Small trials often become slower with extra processes because spawn, imports,
+serialization, and coordination are fixed costs. Larger independent trials
+amortize that overhead.
 
-### Stress larger resource pools
+### Resource-pool stress benchmark
 
-The performance progression is now:
+The `stress` preset keeps execution serial and varies server count across
+3, 10, 30, and 100. Server profiles cycle through the same three canonical
+specialist types in deterministic ID order.
 
-```text
-benchmark -> profile -> optimize measured hot paths -> stress larger resource pools -> identify scaling bottleneck
-```
+One local 60,000-request, 10-trial measurement recorded:
 
-`arl benchmark --preset stress` keeps the deterministic heterogeneous workload
-and Contextual Queue-Aware UCB, but varies both request count (6,000 and
-60,000) and server count (3, 10, 30, and 100). It runs 10 fixed-seed serial
-trials per configuration with three timing repetitions. The canonical
-three-server experiment is not replaced: stress pools are separate and cycle
-the existing SMALL-specialist, MEDIUM/generalist, and LARGE-specialist server
-profiles in deterministic ID order.
+| Servers | Minimum seconds | Microseconds/request | Slowdown vs 3 |
+| ---: | ---: | ---: | ---: |
+| 3 | 2.029 | 3.381 | 1.00x |
+| 10 | 2.880 | 4.801 | 1.42x |
+| 30 | 5.336 | 8.894 | 2.63x |
+| 100 | 13.985 | 23.308 | 6.89x |
 
-The table reports minimum and mean time, requests/second, microseconds per
-request, and minimum-time slowdown relative to the three-server row at the
-same request count. It also shows the simple contextual-state size:
-`server count x 3 workload classes`. Timing CSVs go only to ignored local
-`benchmarks/results/stress_results.csv`; they are not scientific experiment
-artifacts.
+These numbers are machine-dependent and live in ignored benchmark artifacts.
+Their role was to expose a scaling problem, not to establish a portable
+performance claim.
 
-Why server count matters is straightforward. With three servers, one request
-scores three candidates. With 100 servers, that same request may need to score
-100 candidates. Before Phase III, the simulator also refreshed visible queue
-state for every server at every arrival. The existing selection path suggests
-that candidate work may grow with both requests and candidates, but the stress
-benchmark measures whether that expectation is actually visible on a machine.
-It does not claim a theoretical complexity result from the table alone.
+### Profiling
 
-For a focused large-pool call breakdown, the existing profile command accepts
-the same deterministic server-count extension:
+`arl profile` uses `cProfile` around the same task builder and one-worker
+executor. It emits raw and readable summaries beneath ignored `profiles/`.
 
-```bash
-arl profile --requests 60000 --trials 1 --servers 100
-```
+Before the event-driven redesign, a 100-server profile showed both contextual
+candidate selection and per-arrival all-server refresh consuming substantial
+time. After queue advancement changed, the exact contextual candidate scan
+became the dominant high-server-count path.
 
-This profile remains a measurement tool. It helps answer whether policy
-candidate evaluation, queue-state refresh, or another simulator component has
-become the dominant cost before any further optimization or systems-language
-decision is made.
+## Event-driven completion redesign
 
-### Event-driven queue-state advancement
-
-The first queue-state implementation favored simplicity. At every arrival it
-asked every server to discard any completion timestamps at or before the
-arrival time:
+The first correct implementation refreshed every server at every arrival:
 
 ```text
-arrival
-    ↓
-refresh every server
-    ↓
-route using refreshed visible state
+arrival -> refresh server 0 -> ... -> refresh server S-1 -> route
 ```
 
-That behavior is straightforward and correct, but stress measurements with
-larger pools showed that it repeated work for servers whose state had not
-changed. The simulator now keeps a small completion heap owned by the
-simulator:
+That was clear at three servers but repeated work for servers whose state had
+not changed. The final simulator instead keeps a min-heap of scheduled
+completion events:
 
 ```text
-scheduled completion heap
-        ↓
-advance due events through arrival time
-        ↓
-route using current visible state
+assignment
+    -> push (completion time, sequence, server index)
+
+next arrival
+    -> pop only due completions
+    -> update only affected servers
+    -> route against current visible state
 ```
 
-Python's standard-library `heapq` keeps the earliest scheduled completion at
-the front. Every assignment adds an entry containing its completion time, a
-monotonic sequence number, and its server index. Before selection, the
-simulator removes every entry at or before the arrival time; each one decreases
-only that server's visible outstanding work. The sequence number makes
-same-time events deterministic. A completion exactly at an arrival is removed
-before the routing decision, so it no longer counts as outstanding.
+This preserves completion-at-arrival semantics, FIFO schedules, tie order,
+delayed feedback, and all canonical outputs. A test-only implementation of the
+old refresh-all lifecycle remains as a correctness oracle and is compared
+against the event-driven simulator across policies and scenarios.
 
-This was an engineering response to measurement: start with the clear polling
-model, benchmark larger pools, identify the repeated refresh work, then use
-completion events to advance only changed server state. It changes only queue
-visibility. Delayed policy feedback remains a separate completion-ordered heap
-and the capacity-one FIFO schedule remains unchanged. Candidate selection can
-still scale with the number of servers, so this does not make the entire
-simulator an event framework or establish one overall complexity bound.
+This is intentionally not a generic event framework. The simulator needs only
+completion visibility and delayed observations, so two small heaps keep the
+data flow explicit.
 
-### Benchmarking versus profiling
+## Exact candidate selection
 
-Benchmarking asks, **"How fast is the system?"** The benchmark command compares
-elapsed time, throughput, speedup, and efficiency across fixed workload sizes
-and worker counts. It established that the larger workload has enough work to
-make parallel execution worthwhile.
+After queue polling was removed, a normal contextual decision still needed the
+current score for every server. The inputs invalidate at different times:
 
-Profiling asks, **"Where is the time going?"** After identifying the meaningful
-large serial workload, `arl profile` runs its deterministic 60,000-request,
-20-trial heterogeneous workload with one worker under Python's standard
-library `cProfile`. It uses the same task construction and serial executor as
-the benchmark, then writes raw data and a readable summary to ignored local
-`profiles/` artifacts. This sequence matters: benchmarking identifies a useful
-scale, and profiling identifies the code paths worth investigating at that
-scale before any performance changes are made.
+- request class can change every arrival;
+- visible load changes on assignments and completions;
+- one pair's mean/count changes on delayed feedback; and
+- the total observations for a class changes every class completion, altering
+  every uncertainty bonus in that class.
 
-The report uses three intuitive measures:
+A historical ordering is therefore insufficient. A normally slow server can
+win when idle, a specialist can win only for one class, and a less-observed
+server can win through its uncertainty bonus.
 
-- **Self (or total) time** is time spent inside a function itself.
-- **Cumulative time** is time spent in that function plus the functions it
-  calls.
-- **Call count** is how often a function runs; a very high count can matter
-  even when each individual call is short.
-
-The raw table keeps standard-library functions visible because they can be
-meaningful, while the project-focused table makes it easy to inspect only
-`adaptive_resource_lab` code. A high call count is an observation, not by
-itself a reason to optimize.
-
-## End-to-end workflow
-
-1. Receives the request at its `arrival_time`.
-2. Delivers outcomes that completed at or before that time to the policy.
-3. Applies due hidden service-time changes.
-4. Processes completion events at or before that time into visible queue state.
-5. Asks the policy to select a server.
-6. Samples the request's service time and success result.
-7. Calculates queue delay, start time, and completion time.
-8. Records the outcome in a supplied metrics collector.
-9. Holds policy feedback until the request completes.
-
-For example, suppose a request arrives at time `2.0`, its chosen server is
-busy until `3.5`, and its sampled service time is `1.2`. It starts at `3.5`,
-waits `1.5`, completes at `4.7`, and has total latency `2.7`. Metrics can
-record the outcome immediately, but the learning policy receives the `1.2`
-service-time observation only at time `4.7` (or just before a later arrival at
-or after `4.7`).
-
-## Queueing model
-
-For a capacity-one first-come, first-served server:
+The only universal lower bound is:
 
 ```text
-start time = max(arrival time, server next-available time)
-queue delay = start time - arrival time
-completion time = start time + service time
-total latency = queue delay + service time
+score_i,c >= (visible outstanding_i + 1) * 1e-9
 ```
 
-Each server keeps one availability timestamp, so an assignment follows work
-already sent to that server. The simulator has a narrow completion heap for
-visible-load advancement, but no generic event framework, priority queue,
-preemption, cancellation, batching, or parallel work on a server. This is easy
-to inspect, but is not a complete production-cluster model.
+It becomes useful only after finding an exceptionally small current best score
+and still requires live load. Load buckets or a dynamic lower envelope would
+need global updates, exact insertion/removal as queues change, preservation of
+first-index ties, and still admit an `O(S)` worst case.
 
-## Policies
+The final decision was to retain the obvious exhaustive scan. Optional
+candidate-evaluation diagnostics verify that steady-state normal selection
+evaluates exactly `S` candidates. A separate tuple-key reference policy in the
+tests compares arbitrary IDs, contexts, loads, observation counts, ties,
+delayed feedback, and reset behavior against production.
 
-All policies receive the request, ordered server list, and deterministic random
-generator when needed. They may inspect `ServerState`, but never the hidden
-service-time mean.
+## Native acceleration
 
-| Policy | Information and rule | Strength | Limitation |
-| --- | --- | --- | --- |
-| Random | Uniformly samples a server index. | Simple neutral baseline. | Ignores queues, history, cost, and reliability. |
-| Round Robin | Cycles through server indexes. | Balances assignment counts over complete cycles. | Ignores queues and server differences. |
-| Least Loaded | Chooses the lowest-indexed server with the fewest active plus queued requests. | Reacts directly to congestion. | Does not estimate speed, cost, or failure probability. |
-| Epsilon Greedy | Learns mean service time; explores uniformly with `epsilon=0.1`, otherwise chooses the smallest mean. | Simple exploitation with continued exploration. | Queue-blind and based on full history. |
-| UCB | Maximizes an optimistic service-time score using an uncertainty bonus. | Deliberately explores less-observed servers. | Queue-blind and slow to forget old observations. |
-| Queue-Aware UCB | Minimizes a queue-adjusted optimistic service-time estimate. | Uses both learned speed and current congestion. | A capacity-one FIFO heuristic that still uses full-history estimates. |
-| Contextual Queue-Aware UCB | Minimizes a queue-adjusted estimate for the current workload class. | Learns specialization and sees congestion. | Approximates every outstanding job as if it matched the current class. |
-| Sliding-Window UCB | Uses UCB over the most recent 50 completed outcomes globally. | Can forget stale observations. | Noisier estimates and still queue-blind. |
-
-Learning policies optimize service time rather than total latency. Service time
-is the intrinsic duration sampled after assigning work. Total latency also
-includes queue delay, which is partly caused by earlier routing choices. This
-makes the learning target interpretable, but explains why learning the fastest
-server can make total latency worse.
-
-### Epsilon-greedy update
-
-For a completed outcome, epsilon-greedy updates a running mean without storing
-every old sample:
+Once the exact scan was intentionally retained, its numeric loop became a
+reasonable low-level boundary:
 
 ```text
-new mean = old mean + (service time - old mean) / new observation count
+Python policy state + live ServerState
+        |
+        | borrow current mean/count rows
+        | refresh reusable outstanding-load snapshot
+        v
+means, counts, outstanding counts, total observations, alpha
+        |
+        v
+stateless C++17 exhaustive scorer
+        |
+        v
+winning server sequence index
+        |
+        v
+Python selection bookkeeping and delayed observation
 ```
 
-Before a server has an observed completion, it chooses the first unobserved
-server in list order. Since feedback is delayed, an initial burst can assign
-more than one request before the first completion arrives. After each server
-has an observation, it explores with probability `0.1`; otherwise it chooses
-the smallest estimated mean service time.
-
-### UCB score
-
-UCB represents smaller service time as larger reward and chooses the largest
-score:
+The C++ kernel uses `double`, `std::log`, `std::sqrt`, the same arithmetic
+order, and the same `1e-9` floor as Python:
 
 ```text
--estimated mean service time
-+ alpha * sqrt(2 * log(total observations) / server observations)
-```
-
-The second term is an uncertainty bonus: fewer completed observations mean a
-larger bonus. UCB first assigns every server once in index order; while all
-initial assignments are still awaiting feedback, it deterministically chooses
-the least-assigned index. The experiments use `alpha=1.0`.
-
-Sliding-Window UCB uses that same score from one completion-ordered global
-window of 50 outcomes. A new outcome in a full window evicts the globally
-oldest outcome, even if it came from another server. Pending-assignment counts
-stop a server from being treated as unobserved while fresh feedback is pending.
-
-### Queue-Aware UCB
-
-Standard UCB learns that Server 0 is intrinsically quick in the stationary
-scenario, then keeps sending it work because its score does not include the
-queue created by those earlier assignments. Queue-Aware UCB keeps the same
-completed-outcome running means and uncertainty bonus, but uses the lower
-confidence (optimistic) service-time estimate to predict the latency of one
-more request:
-
-```text
-predicted latency = (outstanding requests + 1) × optimistic service time
-optimistic service time = max(estimated mean - UCB bonus, 1e-9)
-```
-
-For example, an estimate of `0.8` with five outstanding requests predicts
-about `6 × 0.8 = 4.8` time units. An idle server estimated at `1.2` predicts
-`1 × 1.2 = 1.2`, so the second server is preferred despite being intrinsically
-slower. This is a practical, queue-aware heuristic, not a proof of an optimal
-UCB algorithm. It assumes capacity-one FIFO servers and roughly comparable
-request sizes; it does not model the actual service time of work already in a
-queue and can still adapt slowly after a hidden regime change.
-
-### Contextual Queue-Aware UCB
-
-The heterogeneous environment shows why one global average can hide a useful
-pattern:
-
-```text
-Server 0:
-good for SMALL
-bad for LARGE
-```
-
-A global `mean_service_time[server_id]` merges those different jobs.
-Contextual Queue-Aware UCB instead keeps small categorical beliefs:
-
-```text
-S0-small    S0-medium    S0-large
-S1-small    S1-medium    S1-large
-S2-small    S2-medium    S2-large
-```
-
-This is a simple contextual bandit because the scheduler uses observable
-information about the current request to choose which learned server estimate
-is relevant. It is not a feature-vector model or regression problem. When a
-request is assigned, the policy saves its workload class by request ID; when
-the delayed completion arrives, it updates the matching `(server_id,
-workload_class)` running mean.
-
-For the current class only, the policy calculates:
-
-```text
-UCB bonus = alpha × sqrt(2 × log(total class observations) / pair observations)
-optimistic contextual service time = max(contextual mean - UCB bonus, 1e-9)
-predicted latency = (outstanding requests + 1) × optimistic contextual service time
-```
-
-It selects the lowest predicted latency, breaking ties by server-list order.
-This preserves visible queue awareness: a LARGE request may use an idle Server
-1 instead of an overloaded LARGE-specialist Server 2.
-
-The policy originally kept these small statistics in readable tuple-key
-dictionaries such as `(server_id, workload_class)`. Profiling showed that
-constructing and hashing those keys dominated millions of hot-path operations,
-so its internal storage is now a server-sequence-by-workload-class list matrix.
-Copied diagnostics still use the same tuple-key dictionary format. This is a
-constant-factor Python interpreter optimization; it does not change the
-algorithm or its asymptotic complexity.
-
-The last formula is intentionally an approximation. A real FIFO queue can
-contain a mixture of SMALL, MEDIUM, and LARGE jobs, but the calculation treats
-all outstanding jobs as if their service behavior matched the request now
-being routed. This milestone isolates the value of categorical contextual
-learning; future work could track queue composition without changing the
-policy's observable-information boundary.
-
-### Phase III: event-driven queues to candidate-selection investigation
-
-The Phase III performance progression is deliberately narrow:
-
-```text
-all-server queue polling
-        ↓
-event-driven completion updates
-        ↓
-contextual candidate selection becomes the dominant high-server cost
-        ↓
-investigate exact selection scaling
-```
-
-After the per-arrival all-server refresh was replaced by simulator-owned
-completion events, profiling a 100-server workload showed that the contextual
-selector, rather than queue-state maintenance, dominated time. This prompted
-an algorithmic investigation before considering lower-level acceleration.
-
-On its normal path for request context `c`, the policy first sums completed
-observations `N_c` across every server. It then visits every server in supplied
-sequence order and calculates:
-
-```text
-bonus_i,c = alpha × sqrt(2 × log(N_c) / n_i,c)
-intrinsic_i,c = max(mean_i,c - bonus_i,c, 1e-9)
-score_i,c = (visible outstanding_i + 1) × intrinsic_i,c
-```
-
-It replaces the winner only when `score_i,c` is strictly smaller, so exact ties
-select the first server in sequence. Before this path, each workload class has
-its own deterministic cold start: the first zero contextual assignment wins in
-sequence order; after every pair has an assignment, pairs still awaiting their
-first completion rotate by least contextual assignment count, then sequence
-order. Assignment increments the corresponding selection count and saves
-`request_id -> workload class` until delayed feedback arrives. A completion
-updates only its saved `(server, class)` running mean and observation count.
-`reset()` clears all these matrices and pending contexts.
-
-The score inputs have different invalidation lifetimes:
-
-- The request class selects a different column on every request.
-- The visible outstanding count changes on an assignment and when a completion
-  becomes visible.
-- A contextual mean and its `n_i,c` change when that pair's delayed
-  observation arrives.
-- `N_c` changes on every completion for class `c`, which changes the UCB bonus
-  for *every* server for that class, not just the completed server.
-
-This means a historical intrinsic ordering is not sufficient. A normally weak
-server can win when it is idle, a specialist can win for another request class,
-and a less-observed server can win through its uncertainty bonus. Queue-load
-buckets would still need an exact current ordering of these context-specific
-intrinsic values. Because `N_c` changes all their bonuses together, keeping
-that ordering current either requires reevaluating all servers after relevant
-feedback or a substantially more complicated dynamic lower-envelope structure.
-Such a structure would also need exact insert/delete updates for each queue
-load transition, preserve first-sequence tie behavior, and still has an
-`O(S)`-candidate worst case when loads occupy distinct buckets.
-
-The only simple universal lower bound is
-`score_i,c >= (visible outstanding_i + 1) × 1e-9`. It can prove that some
-queued candidates lose only after an exceptionally small best score has
-already been found; it does not materially reduce the representative workload
-and still requires discovering the visible loads. Likewise, branch-and-bound
-can safely stop only after evaluating enough candidates to establish such a
-bound, so it has no meaningful exact average-case guarantee here.
-
-The engineering decision is therefore to retain the exhaustive Python normal
-selector. An opt-in `collect_candidate_evaluations=True` diagnostic records
-only normal-path full-score work (mean, nearest-rank p95, and maximum) without
-changing canonical metrics or CSV schemas. The test suite keeps a separate
-tuple-key, full-scan `reference_select_server` oracle and compares it against
-the production selector over deterministic arbitrary states, including 3, 10,
-30, and 100 arbitrary server IDs, contexts, load patterns, observation counts,
-ties, uncertainty settings, delayed feedback, and reset behavior. In steady
-state, the exhaustive baseline records exactly `S` fully evaluated candidates
-per selection.
-
-This is not a proof that no sophisticated exact data structure can be built.
-It is a scoped conclusion: no simple exact pruning or index reduces candidate
-work without comparable global maintenance and much greater architectural
-complexity. The clear future target, if profiling continues to show this loop
-dominant, is low-level acceleration of the intentionally retained full scan,
-not approximate routing.
-
-### Phase IV: isolated native candidate scoring and its boundary lesson
-
-Phase IV follows the evidence chain rather than rewriting a working simulator:
-
-```text
-stress benchmark
-        ↓
-event-driven queue-state advancement
-        ↓
-candidate selection dominates at large server counts
-        ↓
-exact pruning/indexing investigated and rejected
-        ↓
-retain exhaustive rule; isolate its numeric scan in C++
-        ↓
-roughly 3× faster isolated scan, but modest end-to-end improvement
-        ↓
-measure boundary preparation before considering a larger native design
-```
-
-The C++ boundary is intentionally narrow and stateless:
-
-```text
-Python-owned context-major policy rows and visible ServerState
-        ↓  borrow stable rows; refresh one load snapshot buffer
-means, observation counts, outstanding counts, N_c, alpha
-        ↓
-C++ exact exhaustive scan
-        ↓  best server sequence index
-Python records selection and later processes delayed feedback
-```
-
-The native function is exposed through
-`native_select_server_index(means, observation_counts, outstanding_counts,
-total_context_observations, alpha) -> int`. It has no `Request`, `Server`,
-workload enum, dictionary, completion event, or mutable policy object in its
-signature. The policy invokes it only after the existing contextual cold start
-and pending-feedback fallback have finished. It continues to own selection
-counts, pending request contexts, `observe`, `reset`, diagnostics, and all
-simulation behavior.
-
-For direct public calls, the extension validates equal nonempty sequence
-lengths, positive observation counts and total observations, nonnegative
-outstanding counts and alpha, and finite nonnegative means. The normal policy
-path has already established those invariants, so it deliberately avoids a
-redundant Python validation pass. The initial correctness-first boundary built
-three new Python lists per normal selection; that baseline exposed a cost worth
-measuring.
-
-The follow-up keeps all authority in Python while removing those avoidable
-column reconstructions. Contextual matrices are now context-major:
-`[workload class][server sequence index]`. For a normal request, the current
-class's mean and observation-count rows are therefore already stable Python
-lists and can be passed directly. `observe` updates those same list entries in
-place. Visible outstanding load has a different lifetime: it belongs to each
-server's `ServerState` and changes when requests are assigned or complete. The
-policy keeps one Python-owned list only as a reusable, immediate snapshot; it
-overwrites every entry from `ServerState` just before each native call. That
-buffer is never authoritative and is cleared on reset, so it cannot require
-synchronizing Python policy state with C++ or become stale policy state.
-
-The public binding still accepts generic `py::sequence` objects and validates
-direct calls. It borrows the sequence objects and indexes their Python values;
-it does not create `std::vector` copies. The policy uses a private prepared
-entry point that accepts its existing `py::list` objects, also by borrowing,
-after Python has established the normal-path invariants. That trusted entry
-removes duplicate native validation, not scoring checks or mathematical work.
-It remains a stateless function: C++ receives temporary inputs, produces a
-Python integer sequence index, and retains no policy or simulator data.
-
-This illustrates the Phase IV performance lesson: a hot Python kernel can be
-about three times faster in native code while the simulator improves much less.
-Crossing a language boundary costs Python preparation, pybind11 dispatch, and
-scalar conversion. Native code helps most when enough useful work occurs per
-call to amortize those costs. Here the focused boundary benchmark separately
-measures full native policy selection, input preparation, the validating raw
-native call on already-prepared inputs, the production prepared call, and
-post-call Python bookkeeping. It writes no canonical scientific output.
-
-The C++ code uses `double`, `std::log`, `std::sqrt`, the same `1e-9` floor,
-and the same arithmetic order as Python:
-
-```text
-bonus_i = alpha × sqrt(2 × log(N_c) / n_i)
+bonus_i = alpha * sqrt(2 * log(N_c) / n_i)
 optimistic_i = max(mean_i - bonus_i, 1e-9)
-score_i = (outstanding_i + 1) × optimistic_i
+score_i = (outstanding_i + 1) * optimistic_i
 ```
 
-It updates the winner only for `score_i < best_score`, preserving the first
-server in sequence for exact ties. It does not enable fast-math or other
-unsafe floating-point optimizations. The default backend is still
-`backend="python"`; `backend="native"` is explicit and raises a clear error
-when the optional extension was not built. This keeps canonical experiment
-configuration and its default outputs unchanged.
+It replaces the winner only when `score_i < best_score`, preserving the first
+server for exact ties. There is no fast-math flag or approximate selection.
 
-The build uses setuptools plus the lightweight `pybind11` build dependency,
-with no separate native build system. A normal editable install builds the
-optional C++17 extension when a compiler is available. The extension is marked
-optional so the pure-Python package remains understandable and usable on an
-environment without a working native toolchain. Native-only tests skip with an
-explicit reason in that case.
+The public binding accepts generic Python sequences and validates:
 
-Parity is tested at three levels. The direct kernel is compared with an
-independent exact Python selector over deterministic generated states for 3,
-10, 30, and 100 servers across all three workload classes, plus ties, near
-ties, floor cases, uncertainty choices, and congestion. Policy-level tests
-compare selected index, selection and observation counts, means, pending
-contexts, diagnostics, feedback updates, and reset state. Simulator-level
-tests compare assignment traces, start/completion times, queue delays,
-successes, metrics, final visible state, and final policy diagnostics for a
-small heterogeneous scenario and a larger multi-server scenario. A controlled
-native-only check runs all 20 canonical contextual trials and requires their
-scientific results to equal the default Python backend. Spawned workers import
-the extension independently; there is no mutable native state to share.
+- equal nonempty lengths;
+- finite nonnegative means and alpha;
+- positive observation counts and total observations; and
+- nonnegative outstanding counts.
 
-Three separate measurements keep the decision honest. The focused kernel
-benchmark uses deterministic prepared inputs at 3, 10, 30, 100, and 300
-servers and includes full Python-call-to-C++-return time.
-`run_native_boundary_benchmark()` uses deterministic warm policy state to
-separate preparation and boundary components without emitting experiment
-artifacts. The end-to-end native stress benchmark uses the existing
-60,000-request, 10-trial, one-worker workload at 3, 10, 30, and 100 servers
-and compares only otherwise-identical Python and native policies. A kernel
-speedup alone is insufficient: the native backend earns its maintenance cost
-only if the end-to-end measurement improves materially at meaningful server
-counts. Any deeper native policy state remains a separate architecture decision,
-not a default next step.
+The production policy already establishes those invariants after cold start.
+Its private prepared entry point therefore accepts the policy-owned Python
+lists without repeating validation. Context-major matrices let it borrow stable
+mean/count rows. A reusable Python-owned outstanding-count list is overwritten
+from live `ServerState` before every native call; it is a snapshot, never
+authoritative state.
 
-## Delayed feedback
+`backend="python"` remains the default. `backend="native"` is explicit and
+fails clearly if the optional extension was not built. Native tests skip
+cleanly when unavailable.
 
-A policy cannot learn a request's service time when it assigns that request:
-the duration is unknown until service finishes. The simulator delivers feedback
-in completion-time order before the next arrival at or after the completion,
-then flushes any remaining feedback after the workload ends. During a burst,
-a policy can therefore make several decisions before seeing any outcome.
+Parity is checked at three levels:
 
-## Stationary experiment
+1. direct kernel versus an independent Python scorer across generated states;
+2. policy state, selections, observations, pending contexts, and resets; and
+3. full simulator traces, metrics, visible state, multiprocessing import, and
+   all 20 canonical contextual trials.
 
-The stationary experiment has three capacity-one servers:
+Focused native tools distinguish isolated kernel time, Python boundary
+preparation, validating versus prepared calls, bookkeeping, and end-to-end
+stress execution. A faster isolated loop does not imply the same whole-system
+speedup because Python still gathers live load and crosses the pybind11
+boundary once per normal decision.
 
-| Server | Description | Mean service time | Cost/request | Failure probability |
-| --- | --- | ---: | ---: | ---: |
-| 0 | Fast but expensive | 0.8 | 0.050 | 0.01 |
-| 1 | Balanced | 1.2 | 0.025 | 0.02 |
-| 2 | Slow but cheap | 1.8 | 0.010 | 0.03 |
+## Scientific results
 
-Each of 20 trials uses one seed from `0` through `19`. Every policy receives
-the same deterministic workload of 500 requests: request `i` arrives at
-`i * 0.4`, with size `1.0`, priority `0`, and no SLA. Service times and
-failures are stochastic but reproducible from the seed. Metrics include mean
-latency, nearest-rank p95 latency, mean queue delay, service time, failure
-rate, cost, and server use. The summary reports means and sample standard
-deviations across trials; p95 is calculated per trial before averaging.
+The summaries below describe these fixed workloads, not universal policy
+rankings.
 
-This tests how balancing and service-time learning behave when the server
-environment stays fixed but queues matter.
+### Stationary baseline
 
-## Heterogeneous workloads
-
-The first two scenarios are effectively homogeneous: a server's mean service
-time is the same for every request (apart from the existing `size` multiplier),
-so one server can be globally faster than another. The heterogeneous scenario
-adds three observable classes:
-
-```text
-SMALL, MEDIUM, LARGE
-```
-
-The hidden environment uses these class-specific service-time means:
-
-| Server | SMALL | MEDIUM | LARGE |
+| Policy | Mean latency | Mean trial p95 | Mean queue delay |
 | --- | ---: | ---: | ---: |
-| 0 | 0.45 | 1.00 | 2.20 |
-| 1 | 0.90 | 0.65 | 1.10 |
-| 2 | 1.60 | 1.00 | 0.55 |
+| Least Loaded | **3.431** | **8.913** | **2.300** |
+| Queue-Aware UCB | 4.356 | 9.443 | 3.238 |
+| Round Robin | 21.279 | 88.609 | 20.013 |
+| Random | 22.222 | 89.645 | 20.959 |
+| Sliding-Window UCB | 23.165 | 51.048 | 22.108 |
+| Epsilon Greedy | 67.551 | 144.103 | 66.669 |
+| UCB | 67.858 | 145.990 | 66.980 |
 
-Server 0 is a SMALL specialist, Server 1 is best for MEDIUM work and is a
-reasonable generalist, and Server 2 is a LARGE specialist. Thus, no server is
-globally best for every request. The canonical experiment creates 600 requests
-with exactly 200 of each class. It shuffles that class list exactly once with a
-dedicated `random.Random(2026)` before assigning arrivals at `request_id *
-0.4`. Every policy and trial receives that same workload order; simulator seed
-only controls service-time and failure draws. Requests use `size=1.0`, so class
-is the primary workload-size abstraction in this scenario while `size` remains
-backward compatible and continues to scale whichever service-time mean applies.
+Queue-blind learning concentrated work on the fastest intrinsic server and
+created the longest queues. In this workload, direct load balancing beat
+service-speed learning.
 
-This reveals a representation limit in the original learning policies. They
-receive `request.workload_class` but intentionally retain a single estimate:
+### Regime change
 
-```text
-mean_service_time[server]
-```
-
-That cannot express that Server 0 is good for SMALL but bad for LARGE.
-Contextual Queue-Aware UCB is included in this experiment and instead learns:
-
-```text
-mean_service_time[(server, workload_class)]
-```
-
-Class-specific latency and routing counts are calculated from each outcome's
-`request_id` and the original request lookup, not inferred from service time
-or the selected server.
-
-The existing scalar `ServiceTimeChange` is intentionally rejected for a server
-with a workload profile: changing just one mean would not say which of the
-three hidden class means should change. The canonical regime-change experiment
-continues to use profile-free servers unchanged.
-
-## Regime-change experiment
-
-The nonstationary experiment starts with the same servers, arrivals, policies,
-and seeds. At time `100.0`, immediately before routing the request arriving at
-that time, hidden service-time means change:
-
-| Server | Before | At time 100.0 and after |
+| Policy | Overall mean latency | Post-change mean latency |
 | --- | ---: | ---: |
-| 0 | 0.8 | 1.8 |
-| 1 | 1.2 | 0.7 |
-| 2 | 1.8 | 1.8 |
+| Least Loaded | **4.128** | **5.171** |
+| Queue-Aware UCB | 4.996 | 5.671 |
+| Sliding-Window UCB | 21.456 | 26.875 |
+| Round Robin | 24.576 | 36.970 |
+| Random | 24.926 | 37.273 |
+| UCB | 97.529 | 165.129 |
+| Epsilon Greedy | 112.657 | 194.386 |
 
-Policies are not notified. They learn only from later completed outcomes, and
-already assigned work keeps its initially sampled service time. Pre-change
-metrics cover arrivals before `100.0`; the arrival exactly at `100.0` is
-post-change. Post-change metrics describe requests assigned in the new
-environment, not merely outcomes that happen to complete after that time.
+UCB sent an average of 185.10 post-change requests to the now-slow Server 0
+and 60.30 to the now-fast Server 1. Queue-Aware UCB sent 60.15 and 141.60.
+Congestion did not erase stale evidence, but it prevented severe overload.
 
-Full-history epsilon-greedy, UCB, and Queue-Aware UCB may adapt slowly because
-their estimates include data from when Server 0 was fastest. Queue-Aware UCB
-can still divert work when that stale preference creates visible congestion;
-Sliding-Window UCB instead tests whether forgetting old outcomes improves its
-service-speed estimate.
+### Heterogeneous workload
 
-## Key findings
+| Policy | Mean latency | Mean queue delay |
+| --- | ---: | ---: |
+| Contextual Queue-Aware UCB | **1.202** | **0.501** |
+| Least Loaded | 2.176 | 1.145 |
+| Queue-Aware UCB | 2.668 | 1.648 |
+| Round Robin | 4.778 | 3.763 |
+| Random | 7.311 | 6.274 |
+| Sliding-Window UCB | 16.189 | 15.157 |
+| UCB | 70.305 | 69.365 |
+| Epsilon Greedy | 77.272 | 76.324 |
 
-The generated summaries describe this workload, not a universal ranking. In
-the stationary 20-trial run, Least Loaded has the smallest mean latency
-(`3.431`) and mean trial-level p95 latency (`8.913`). Queue-Aware UCB follows
-at `4.356` mean latency and `9.443` mean trial-level p95: it substantially
-improves on queue-blind learning but does not beat the purely load-aware rule
-in this particular workload. Random and Round Robin are around `22`;
-Sliding-Window UCB is `23.165`; and queue-blind full-history learning is much
-higher: epsilon-greedy `67.551` and UCB `67.858`. Their mean queue delays are
-about `66.7` and `67.0` after concentrating assignments on Server 0.
+Contextual Queue-Aware UCB learned specialization and kept queues controlled.
+On average it sent 159.25 SMALL requests to Server 0, 118.20 MEDIUM requests
+to Server 1, and 152.20 LARGE requests to Server 2, out of 200 per class.
 
-In the regime-change run, Least Loaded remains lowest overall (`4.128`) and
-post-change (`5.171`) mean latency. Epsilon-greedy and UCB retain a preference
-for now-slow Server 0: on average they send `216.55` and `185.10` post-change
-requests to it, versus `24.45` and `60.30` to now-fast Server 1. Their
-post-change mean latencies are `194.386` and `165.129`. Queue-Aware UCB sends
-only `60.15` post-change requests to Server 0 and `141.60` to Server 1,
-reaching `5.671` post-change mean latency. Its full-history estimates still
-adapt imperfectly, but queue visibility prevents the severe overload seen in
-standard UCB. Sliding-Window UCB sends more work to Server 1 (`163.00`) and
-reaches `26.875` post-change mean latency, but remains above Least Loaded
-(`5.171`) under this heavy load.
+Trial-level p95 values are calculated with the nearest-rank rule and then
+averaged across trials. They are not pooled request-level percentiles.
 
-## Limitations
+## Validation strategy
 
-- Requests are simplified; priority and SLA do not currently affect routing.
-- Servers have capacity one and a FIFO queue.
-- Learning objectives are queue-blind service-time objectives, not total
-  latency or cost/reliability tradeoffs.
-- Most learning policies are non-contextual: they do not maintain distinct
-  estimates for the observable workload classes.
-- Contextual Queue-Aware UCB treats mixed-class FIFO queues as though their
-  outstanding jobs match the current request's class.
-- Service times and failures use synthetic distributions.
-- This is a simulator, not a cloud deployment; it has no real APIs, database,
-  resource manager, or production telemetry.
-- No result claims that a policy is universally best; workloads and objectives
-  can change the ranking.
+The test suite tells the architecture's correctness story:
+
+- model validation rejects invalid and non-finite inputs;
+- server tests lock FIFO and standalone refresh behavior;
+- simulator tests lock event ordering, delayed feedback, resets, and
+  event-driven/reference equivalence;
+- policy tests cover cold starts, tie-breaking, learning, queue awareness,
+  reference equivalence, and diagnostics;
+- native tests cover validation and Python parity, skipping when unavailable;
+- runner tests compare serial and spawned-worker results;
+- artifact tests cover cleanup and atomic publication;
+- comparison tests cover schema validation and seed-identity pairing; and
+- one end-to-end test locks SHA-256 hashes for all six canonical CSVs.
+
+Canonical artifacts are deterministic, while metadata timestamps, run IDs,
+elapsed times, plots, benchmark CSVs, and profile data are intentionally not
+used as byte-for-byte scientific locks.
+
+## Current limitations and lessons
+
+- Workloads, service times, and failures are synthetic.
+- Servers are capacity-one FIFO resources with no priority, preemption,
+  cancellation, batching, or per-server parallelism.
+- Priority and SLA request fields do not influence current policies.
+- Most learning objectives target service time rather than total latency,
+  cost, or reliability.
+- Contextual queue prediction approximates mixed-class outstanding work using
+  the class of the new request.
+- Exact candidate scoring remains linear in server count.
+- Native acceleration is optional and increasingly useful only when candidate
+  pools are large enough to amortize preparation and call overhead.
+- Python remains responsible for gathering current server load.
+- Parallelism is local and trial-level. There is no distributed/cloud
+  execution, database, API, or production scheduler integration.
+- A policy ranking is a property of a workload and objective, not a universal
+  result.
+
+The main engineering lessons are similarly bounded:
+
+1. delayed feedback and visible queue state must be modeled separately;
+2. deterministic parallelism requires restoring semantic order before
+   aggregation;
+3. event-driven state advancement removes repeated polling without requiring a
+   generic event framework;
+4. exact pruning should earn its complexity against the real invalidation
+   pattern; and
+5. a native hot loop is only as useful as the Python/native boundary around it.
