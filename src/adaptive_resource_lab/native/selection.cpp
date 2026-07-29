@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <string>
 
 #include <pybind11/pybind11.h>
 
@@ -25,7 +26,7 @@ std::size_t checked_sequence_length(const py::sequence& sequence, const char* na
     return static_cast<std::size_t>(length);
 }
 
-std::size_t select_contextual_queue_aware_ucb(
+void validate_contextual_queue_aware_ucb_inputs(
     const py::sequence& means,
     const py::sequence& observation_counts,
     const py::sequence& outstanding_counts,
@@ -44,9 +45,9 @@ std::size_t select_contextual_queue_aware_ucb(
         throw py::value_error("alpha must be finite and nonnegative");
     }
 
-    // This validation makes direct calls fail safely. The policy has already
-    // established these normal-path invariants, so it performs no duplicate
-    // Python-side validation before entering the extension.
+    // This validation makes direct public calls fail safely. The policy's
+    // private prepared-input entry point has already established these
+    // normal-path invariants, so it intentionally does not repeat them.
     for (std::size_t index = 0; index < candidate_count; ++index) {
         const double mean = py::cast<double>(means[index]);
         const std::int64_t observation_count = py::cast<std::int64_t>(observation_counts[index]);
@@ -61,6 +62,15 @@ std::size_t select_contextual_queue_aware_ucb(
             throw py::value_error("outstanding_counts must contain nonnegative values");
         }
     }
+}
+
+std::size_t score_contextual_queue_aware_ucb(
+    const py::sequence& means,
+    const py::sequence& observation_counts,
+    const py::sequence& outstanding_counts,
+    std::int64_t total_context_observations,
+    double alpha) {
+    const std::size_t candidate_count = static_cast<std::size_t>(py::len(means));
 
     const double log_total_context_observations =
         std::log(static_cast<double>(total_context_observations));
@@ -85,6 +95,43 @@ std::size_t select_contextual_queue_aware_ucb(
     return selected_index;
 }
 
+std::size_t select_contextual_queue_aware_ucb(
+    const py::sequence& means,
+    const py::sequence& observation_counts,
+    const py::sequence& outstanding_counts,
+    std::int64_t total_context_observations,
+    double alpha) {
+    validate_contextual_queue_aware_ucb_inputs(
+        means,
+        observation_counts,
+        outstanding_counts,
+        total_context_observations,
+        alpha);
+    return score_contextual_queue_aware_ucb(
+        means,
+        observation_counts,
+        outstanding_counts,
+        total_context_observations,
+        alpha);
+}
+
+std::size_t select_contextual_queue_aware_ucb_prepared(
+    const py::list& means,
+    const py::list& observation_counts,
+    const py::list& outstanding_counts,
+    std::int64_t total_context_observations,
+    double alpha) {
+    // This deliberately accepts only Python lists. pybind11 borrows the list
+    // objects; it does not construct std::vector copies. The contextual
+    // policy owns and refreshes these lists immediately before each call.
+    return score_contextual_queue_aware_ucb(
+        means,
+        observation_counts,
+        outstanding_counts,
+        total_context_observations,
+        alpha);
+}
+
 }  // namespace
 
 PYBIND11_MODULE(_native, module) {
@@ -98,4 +145,13 @@ PYBIND11_MODULE(_native, module) {
         py::arg("total_context_observations"),
         py::arg("alpha"),
         "Return the lowest-score Contextual Queue-Aware UCB candidate index.");
+    module.def(
+        "_select_contextual_queue_aware_ucb_prepared",
+        &select_contextual_queue_aware_ucb_prepared,
+        py::arg("means"),
+        py::arg("observation_counts"),
+        py::arg("outstanding_counts"),
+        py::arg("total_context_observations"),
+        py::arg("alpha"),
+        "Internal trusted entry point for policy-owned prepared Python lists.");
 }

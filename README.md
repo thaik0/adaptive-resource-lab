@@ -240,20 +240,22 @@ intended to guide later investigation, not to establish a fixed ranking.
 
 Phase IV adds a deliberately narrow, opt-in C++ implementation of the exact
 Contextual Queue-Aware UCB full scan. Python still owns the simulator, policy
-state, delayed feedback, metrics, and experiments. On the policy's already
-valid normal path it creates three primitive lists (contextual means,
-observation counts, and visible outstanding counts), calls the stateless
-native kernel, receives a sequence index, and completes all bookkeeping in
-Python. The extension validates direct calls safely; the policy does not add a
-second Python validation pass.
+state, delayed feedback, metrics, and experiments. The native path borrows the
+current workload class's stable Python mean/count rows and refreshes a reusable
+Python-owned visible-load buffer before calling the stateless kernel. It
+receives a sequence index and completes all bookkeeping in Python. The
+extension validates direct public calls safely; the policy uses an internal
+prepared-input path after its existing normal-path checks.
 
 The default remains `backend="python"`. `backend="native"` is an explicit
 measurement and parity path rather than a silent change to canonical runs.
 Native-specific measurement helpers live in
 `adaptive_resource_lab.native_benchmark`: `run_kernel_benchmark()` includes
-the full Python-call-to-native-return cost, and
-`run_native_stress_benchmark()` compares unchanged serial stress simulations.
-Their results are local machine measurements, not canonical scientific output.
+the full Python-call-to-native-return cost,
+`run_native_boundary_benchmark()` separates preparation and call components,
+and `run_native_stress_benchmark()` compares unchanged serial stress
+simulations. Their results are local machine measurements, not canonical
+scientific output.
 
 The public package supports direct use as well:
 

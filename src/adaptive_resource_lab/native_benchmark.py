@@ -10,10 +10,18 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from math import log, sqrt
+import random
 from time import perf_counter
+from types import SimpleNamespace
 
 from .benchmark import build_stress_benchmark_trial_tasks
-from .native import NATIVE_AVAILABLE, native_select_server_index
+from .models import Request, WorkloadClass
+from .native import (
+    NATIVE_AVAILABLE,
+    _native_select_server_index_prepared,
+    native_select_server_index,
+)
+from .policies import ContextualQueueAwareUCBPolicy
 from .runner import execute_trial_tasks
 
 DEFAULT_KERNEL_SERVER_COUNTS = (3, 10, 30, 100, 300)
@@ -32,6 +40,21 @@ class KernelBenchmarkResult:
     python_selections_per_second: float
     native_selections_per_second: float
     native_speedup: float
+
+
+@dataclass(frozen=True)
+class NativeBoundaryBenchmarkResult:
+    """Approximate components of one production native normal-path selection."""
+
+    server_count: int
+    calls_per_measurement: int
+    repetitions: int
+    full_native_policy_seconds_per_selection: float
+    reconstructed_inputs_seconds_per_selection: float
+    input_preparation_seconds_per_selection: float
+    raw_validating_native_seconds_per_selection: float
+    prepared_native_seconds_per_selection: float
+    post_call_bookkeeping_seconds_per_selection: float
 
 
 @dataclass(frozen=True)
@@ -114,6 +137,113 @@ def run_kernel_benchmark(
                 native_selections_per_second=1.0 / native_seconds_per_selection,
                 native_speedup=(
                     python_seconds_per_selection / native_seconds_per_selection
+                ),
+            )
+        )
+    return tuple(results)
+
+
+def run_native_boundary_benchmark(
+    *,
+    server_counts: Sequence[int] = DEFAULT_KERNEL_SERVER_COUNTS,
+    calls_per_measurement: int = 20_000,
+    repetitions: int = 3,
+) -> tuple[NativeBoundaryBenchmarkResult, ...]:
+    """Measure production-boundary components on deterministic warm state.
+
+    The mean and count inputs are the policy's stable Python-owned rows. Input
+    preparation therefore measures the visible-load buffer refresh, row lookup,
+    total-count calculation, and small result tuple used by production code.
+    A reconstructing comparison retains the former three-list shape only in
+    this developer benchmark; it is not a production code path.
+    ``raw_validating`` retains the public function's defensive validation;
+    ``prepared`` is the policy's trusted, list-only entry point and includes
+    pybind11 dispatch, scalar conversion, and the C++ score scan. The latter
+    is an upper bound for native scoring because those parts are not separately
+    timed inside the extension.
+    """
+    _require_native()
+    _validate_measurement_inputs(server_counts, calls_per_measurement, repetitions)
+
+    results: list[NativeBoundaryBenchmarkResult] = []
+    for server_count in server_counts:
+        policy, servers = _prepared_native_policy_state(server_count)
+        workload_index = policy._workload_index(WorkloadClass.MEDIUM)
+        means, observation_counts, outstanding_counts, total_context_observations = (
+            policy._prepare_native_inputs(servers, workload_index)
+        )
+
+        raw_validating_selector = lambda: native_select_server_index(
+            means,
+            observation_counts,
+            outstanding_counts,
+            total_context_observations,
+            policy.alpha,
+        )
+        prepared_selector = lambda: _native_select_server_index_prepared(
+            means,
+            observation_counts,
+            outstanding_counts,
+            total_context_observations,
+            policy.alpha,
+        )
+        if raw_validating_selector() != prepared_selector():
+            raise RuntimeError("prepared native selector did not match public selector")
+
+        reconstructed_inputs_seconds_per_selection = _minimum_elapsed(
+            lambda: _reconstruct_native_inputs(
+                means, observation_counts, servers
+            ),
+            calls_per_measurement,
+            repetitions,
+        ) / calls_per_measurement
+        input_preparation_seconds_per_selection = _minimum_elapsed(
+            lambda: policy._prepare_native_inputs(servers, workload_index)[3],
+            calls_per_measurement,
+            repetitions,
+        ) / calls_per_measurement
+        raw_validating_native_seconds_per_selection = _minimum_elapsed(
+            raw_validating_selector,
+            calls_per_measurement,
+            repetitions,
+        ) / calls_per_measurement
+        prepared_native_seconds_per_selection = _minimum_elapsed(
+            prepared_selector,
+            calls_per_measurement,
+            repetitions,
+        ) / calls_per_measurement
+        full_native_policy_seconds_per_selection = _minimum_elapsed_from_factory(
+            lambda: _full_native_selection_selector(server_count, calls_per_measurement),
+            calls_per_measurement,
+            repetitions,
+        ) / calls_per_measurement
+        post_call_bookkeeping_seconds_per_selection = _minimum_elapsed_from_factory(
+            lambda: _post_call_bookkeeping_selector(server_count, calls_per_measurement),
+            calls_per_measurement,
+            repetitions,
+        ) / calls_per_measurement
+        results.append(
+            NativeBoundaryBenchmarkResult(
+                server_count=server_count,
+                calls_per_measurement=calls_per_measurement,
+                repetitions=repetitions,
+                full_native_policy_seconds_per_selection=(
+                    full_native_policy_seconds_per_selection
+                ),
+                reconstructed_inputs_seconds_per_selection=(
+                    reconstructed_inputs_seconds_per_selection
+                ),
+                input_preparation_seconds_per_selection=(
+                    input_preparation_seconds_per_selection
+                ),
+                raw_validating_native_seconds_per_selection=(
+                    raw_validating_native_seconds_per_selection
+                ),
+                prepared_native_seconds_per_selection=(
+                    prepared_native_seconds_per_selection
+                ),
+                post_call_bookkeeping_seconds_per_selection=(
+                    post_call_bookkeeping_seconds_per_selection
                 ),
             )
         )
@@ -215,6 +345,94 @@ def _prepared_kernel_inputs(
     )
 
 
+def _prepared_native_policy_state(
+    server_count: int,
+) -> tuple[ContextualQueueAwareUCBPolicy, list[SimpleNamespace]]:
+    """Build deterministic normal-path policy state without simulator work."""
+    means, observation_counts, outstanding_counts = _prepared_kernel_inputs(server_count)
+    servers = [
+        SimpleNamespace(
+            config=SimpleNamespace(server_id=10_000 + index),
+            state=SimpleNamespace(total_requests_in_system=outstanding_counts[index]),
+        )
+        for index in range(server_count)
+    ]
+    policy = ContextualQueueAwareUCBPolicy(alpha=0.65, backend="native")
+    policy._initialize_contextual_storage(servers)
+    for workload_index in range(len(WorkloadClass)):
+        policy._selection_counts[workload_index][:] = [1] * server_count
+        policy._observation_counts[workload_index][:] = observation_counts
+        policy._estimated_mean_service_times[workload_index][:] = means
+    return policy, servers
+
+
+def _reconstruct_native_inputs(
+    means: list[float],
+    observation_counts: list[int],
+    servers: Sequence[SimpleNamespace],
+) -> tuple[list[float], list[int], list[int], int]:
+    """Recreate the former per-call list work for a local comparison only."""
+    total_context_observations = 0
+    for observation_count in observation_counts:
+        total_context_observations += observation_count
+    return (
+        [means[index] for index in range(len(servers))],
+        [observation_counts[index] for index in range(len(servers))],
+        [server.state.total_requests_in_system for server in servers],
+        total_context_observations,
+    )
+
+
+def _full_native_selection_selector(
+    server_count: int, calls_per_measurement: int
+) -> Callable[[], int]:
+    """Return a warm production selector with requests allocated out of band."""
+    policy, servers = _prepared_native_policy_state(server_count)
+    requests = tuple(
+        Request(
+            request_id=request_id,
+            arrival_time=0.0,
+            workload_class=WorkloadClass.MEDIUM,
+        )
+        for request_id in range(calls_per_measurement)
+    )
+    request_index = 0
+    rng = random.Random(0)
+
+    def select() -> int:
+        nonlocal request_index
+        request = requests[request_index]
+        request_index += 1
+        return policy.select_server(request, servers, rng)
+
+    return select
+
+
+def _post_call_bookkeeping_selector(
+    server_count: int, calls_per_measurement: int
+) -> Callable[[], int]:
+    """Return only the Python bookkeeping that follows a native result."""
+    policy, _ = _prepared_native_policy_state(server_count)
+    requests = tuple(
+        Request(
+            request_id=request_id,
+            arrival_time=0.0,
+            workload_class=WorkloadClass.MEDIUM,
+        )
+        for request_id in range(calls_per_measurement)
+    )
+    request_index = 0
+    workload_index = policy._workload_index(WorkloadClass.MEDIUM)
+
+    def record() -> int:
+        nonlocal request_index
+        request = requests[request_index]
+        request_index += 1
+        return policy._record_selection(0, request, workload_index)
+
+    return record
+
+
 def _python_select_server_index(
     means: Sequence[float],
     observation_counts: Sequence[int],
@@ -262,6 +480,22 @@ def _minimum_elapsed(
     """Return the lowest complete batch time without timing setup work."""
     elapsed_samples: list[float] = []
     for _ in range(repetitions):
+        started_at = perf_counter()
+        for _ in range(calls_per_measurement):
+            selector()
+        elapsed_samples.append(perf_counter() - started_at)
+    return min(elapsed_samples)
+
+
+def _minimum_elapsed_from_factory(
+    selector_factory: Callable[[], Callable[[], object]],
+    calls_per_measurement: int,
+    repetitions: int,
+) -> float:
+    """Time selectors that need clean mutable policy state per repetition."""
+    elapsed_samples: list[float] = []
+    for _ in range(repetitions):
+        selector = selector_factory()
         started_at = perf_counter()
         for _ in range(calls_per_measurement):
             selector()

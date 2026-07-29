@@ -10,6 +10,9 @@ from collections.abc import Sequence
 
 try:
     from ._native import select_contextual_queue_aware_ucb as _select_contextual_queue_aware_ucb
+    from ._native import (
+        _select_contextual_queue_aware_ucb_prepared as _select_contextual_queue_aware_ucb_prepared,
+    )
 except ImportError as error:
     NATIVE_AVAILABLE = False
     _NATIVE_IMPORT_ERROR = error
@@ -37,6 +40,28 @@ def native_select_server_index(
             "install the project with a working C++ compiler and pybind11"
         ) from _NATIVE_IMPORT_ERROR
     return _select_contextual_queue_aware_ucb(
+        means,
+        observation_counts,
+        outstanding_counts,
+        total_context_observations,
+        alpha,
+    )
+
+
+def _native_select_server_index_prepared(
+    means: list[float],
+    observation_counts: list[int],
+    outstanding_counts: list[int],
+    total_context_observations: int,
+    alpha: float,
+) -> int:
+    """Call the internal fast path with policy-owned, valid Python lists.
+
+    This is intentionally private. ``native_select_server_index`` remains the
+    validating public boundary, while the policy avoids repeating validation
+    after its cold-start and feedback rules have established the invariants.
+    """
+    return _select_contextual_queue_aware_ucb_prepared(
         means,
         observation_counts,
         outstanding_counts,

@@ -573,7 +573,7 @@ complexity. The clear future target, if profiling continues to show this loop
 dominant, is low-level acceleration of the intentionally retained full scan,
 not approximate routing.
 
-### Phase IV: isolated native candidate scoring
+### Phase IV: isolated native candidate scoring and its boundary lesson
 
 Phase IV follows the evidence chain rather than rewriting a working simulator:
 
@@ -587,13 +587,17 @@ candidate selection dominates at large server counts
 exact pruning/indexing investigated and rejected
         ↓
 retain exhaustive rule; isolate its numeric scan in C++
+        ↓
+roughly 3× faster isolated scan, but modest end-to-end improvement
+        ↓
+measure boundary preparation before considering a larger native design
 ```
 
 The C++ boundary is intentionally narrow and stateless:
 
 ```text
-Python-owned policy matrices and visible ServerState
-        ↓  build primitive numeric lists
+Python-owned context-major policy rows and visible ServerState
+        ↓  borrow stable rows; refresh one load snapshot buffer
 means, observation counts, outstanding counts, N_c, alpha
         ↓
 C++ exact exhaustive scan
@@ -614,12 +618,39 @@ For direct public calls, the extension validates equal nonempty sequence
 lengths, positive observation counts and total observations, nonnegative
 outstanding counts and alpha, and finite nonnegative means. The normal policy
 path has already established those invariants, so it deliberately avoids a
-redundant Python validation pass. Calls still cross three newly created Python
-lists per normal selection; the pybind11 binding reads their primitive values
-directly during validation and scoring and does not construct a persistent
-native policy or C++ vectors. This is a correctness-first baseline: argument
-preparation and scalar conversion are intentionally measured before changing
-data ownership.
+redundant Python validation pass. The initial correctness-first boundary built
+three new Python lists per normal selection; that baseline exposed a cost worth
+measuring.
+
+The follow-up keeps all authority in Python while removing those avoidable
+column reconstructions. Contextual matrices are now context-major:
+`[workload class][server sequence index]`. For a normal request, the current
+class's mean and observation-count rows are therefore already stable Python
+lists and can be passed directly. `observe` updates those same list entries in
+place. Visible outstanding load has a different lifetime: it belongs to each
+server's `ServerState` and changes when requests are assigned or complete. The
+policy keeps one Python-owned list only as a reusable, immediate snapshot; it
+overwrites every entry from `ServerState` just before each native call. That
+buffer is never authoritative and is cleared on reset, so it cannot require
+synchronizing Python policy state with C++ or become stale policy state.
+
+The public binding still accepts generic `py::sequence` objects and validates
+direct calls. It borrows the sequence objects and indexes their Python values;
+it does not create `std::vector` copies. The policy uses a private prepared
+entry point that accepts its existing `py::list` objects, also by borrowing,
+after Python has established the normal-path invariants. That trusted entry
+removes duplicate native validation, not scoring checks or mathematical work.
+It remains a stateless function: C++ receives temporary inputs, produces a
+Python integer sequence index, and retains no policy or simulator data.
+
+This illustrates the Phase IV performance lesson: a hot Python kernel can be
+about three times faster in native code while the simulator improves much less.
+Crossing a language boundary costs Python preparation, pybind11 dispatch, and
+scalar conversion. Native code helps most when enough useful work occurs per
+call to amortize those costs. Here the focused boundary benchmark separately
+measures full native policy selection, input preparation, the validating raw
+native call on already-prepared inputs, the production prepared call, and
+post-call Python bookkeeping. It writes no canonical scientific output.
 
 The C++ code uses `double`, `std::log`, `std::sqrt`, the same `1e-9` floor,
 and the same arithmetic order as Python:
@@ -657,16 +688,18 @@ native-only check runs all 20 canonical contextual trials and requires their
 scientific results to equal the default Python backend. Spawned workers import
 the extension independently; there is no mutable native state to share.
 
-Two separate measurements keep the decision honest. The focused kernel
+Three separate measurements keep the decision honest. The focused kernel
 benchmark uses deterministic prepared inputs at 3, 10, 30, 100, and 300
-servers and includes full Python-call-to-C++-return time. The end-to-end native
-stress benchmark uses the existing 60,000-request, 10-trial, one-worker
-workload at 3, 10, 30, and 100 servers and compares only otherwise-identical
-Python and native policies. A kernel speedup alone is insufficient: the native
-backend earns its maintenance cost only if the end-to-end measurement improves
-materially at meaningful server counts. The next possible milestone, only if
-that measurement warrants it, is profiling list preparation and boundary cost;
-it is not moving simulator or policy state into C++ by default.
+servers and includes full Python-call-to-C++-return time.
+`run_native_boundary_benchmark()` uses deterministic warm policy state to
+separate preparation and boundary components without emitting experiment
+artifacts. The end-to-end native stress benchmark uses the existing
+60,000-request, 10-trial, one-worker workload at 3, 10, 30, and 100 servers
+and compares only otherwise-identical Python and native policies. A kernel
+speedup alone is insufficient: the native backend earns its maintenance cost
+only if the end-to-end measurement improves materially at meaningful server
+counts. Any deeper native policy state remains a separate architecture decision,
+not a default next step.
 
 ## Delayed feedback
 

@@ -984,9 +984,9 @@ def test_contextual_queue_aware_ucb_indexed_storage_supports_ten_arbitrary_serve
     assert policy._server_indexes_by_id == {
         server_id: index for index, server_id in enumerate(server_ids)
     }
-    assert len(policy._selection_counts) == len(server_ids)
-    assert len(policy._observation_counts) == len(server_ids)
-    assert all(len(row) == len(WorkloadClass) for row in policy._selection_counts)
+    assert len(policy._selection_counts) == len(WorkloadClass)
+    assert len(policy._observation_counts) == len(WorkloadClass)
+    assert all(len(row) == len(server_ids) for row in policy._selection_counts)
     assert policy.selection_counts.keys() == expected_keys
     assert policy.observation_counts.keys() == expected_keys
     assert policy.estimated_mean_service_times.keys() == expected_keys
@@ -1273,9 +1273,9 @@ def test_contextual_queue_aware_ucb_preserves_near_ties_against_reference() -> N
         server_id = server.config.server_id
         pair = (server_id, request.workload_class)
         mean_service_time = (1.0, 1.0 - 1e-12, 2.0)[index]
-        policy._selection_counts[index][workload_index] = 1
-        policy._observation_counts[index][workload_index] = 1
-        policy._estimated_mean_service_times[index][workload_index] = (
+        policy._selection_counts[workload_index][index] = 1
+        policy._observation_counts[workload_index][index] = 1
+        policy._estimated_mean_service_times[workload_index][index] = (
             mean_service_time
         )
         reference.selection_counts[pair] = 1
@@ -1313,9 +1313,9 @@ def test_contextual_queue_aware_ucb_matches_tuple_key_reference_normal_path(
 
     for index, server in enumerate(servers):
         pair = (server.config.server_id, workload_class)
-        policy._selection_counts[index][workload_index] = 1
-        policy._observation_counts[index][workload_index] = counts[index]
-        policy._estimated_mean_service_times[index][workload_index] = means[index]
+        policy._selection_counts[workload_index][index] = 1
+        policy._observation_counts[workload_index][index] = counts[index]
+        policy._estimated_mean_service_times[workload_index][index] = means[index]
         reference.selection_counts[pair] = 1
         reference.observation_counts[pair] = counts[index]
         reference.estimated_mean_service_times[pair] = means[index]
@@ -1367,13 +1367,13 @@ def test_contextual_queue_aware_ucb_matches_exhaustive_reference_generated_state
                 # Deliberately use a broad range to include weak servers and
                 # near ties, while alpha=100 exercises the 1e-9 floor.
                 mean_service_time = 0.25 + state_rng.randrange(0, 400) / 100
-                policy._selection_counts[server_index][workload_index] = (
+                policy._selection_counts[workload_index][server_index] = (
                     selection_count
                 )
-                policy._observation_counts[server_index][workload_index] = (
+                policy._observation_counts[workload_index][server_index] = (
                     observation_count
                 )
-                policy._estimated_mean_service_times[server_index][workload_index] = (
+                policy._estimated_mean_service_times[workload_index][server_index] = (
                     mean_service_time
                 )
                 reference.selection_counts[pair] = selection_count
