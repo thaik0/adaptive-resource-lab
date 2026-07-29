@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from typing import Protocol
 
 from .models import Request, RequestOutcome, WorkloadClass
+from .native import NATIVE_AVAILABLE, native_select_server_index
 from .server import Server
 
 
@@ -490,14 +491,26 @@ class ContextualQueueAwareUCBPolicy:
     )
 
     def __init__(
-        self, alpha: float = 1.0, *, collect_candidate_evaluations: bool = False
+        self,
+        alpha: float = 1.0,
+        *,
+        collect_candidate_evaluations: bool = False,
+        backend: str = "python",
     ) -> None:
         if not isfinite(alpha) or alpha < 0.0:
             raise ValueError("alpha must be finite and greater than or equal to 0.0")
         if not isinstance(collect_candidate_evaluations, bool):
             raise TypeError("collect_candidate_evaluations must be a boolean")
+        if backend not in {"python", "native"}:
+            raise ValueError("backend must be either 'python' or 'native'")
+        if backend == "native" and not NATIVE_AVAILABLE:
+            raise RuntimeError(
+                "native Contextual Queue-Aware UCB support is unavailable; "
+                "install the project with a working C++ compiler and pybind11"
+            )
 
         self.alpha = alpha
+        self.backend = backend
         self._collect_candidate_evaluations = collect_candidate_evaluations
         self.reset()
 
@@ -604,31 +617,49 @@ class ContextualQueueAwareUCBPolicy:
         for index in range(len(servers)):
             total_context_observations += observation_counts[index][workload_index]
 
-        alpha = self.alpha
-        log_total_context_observations = log(total_context_observations)
-        estimated_mean_service_times = self._estimated_mean_service_times
-        minimum_service_time = self._MINIMUM_SERVICE_TIME
         diagnostics = self._candidate_evaluation_accumulator
         if diagnostics is not None:
             diagnostics.record(len(servers))
-        selected_index = 0
-        best_predicted_latency = float("inf")
-        for index, server in enumerate(servers):
-            observation_count = observation_counts[index][workload_index]
-            mean_service_time = estimated_mean_service_times[index][workload_index]
-            bonus = alpha * sqrt(
-                2.0 * log_total_context_observations / observation_count
+        if self.backend == "native":
+            selected_index = native_select_server_index(
+                [
+                    self._estimated_mean_service_times[index][workload_index]
+                    for index in range(len(servers))
+                ],
+                [
+                    observation_counts[index][workload_index]
+                    for index in range(len(servers))
+                ],
+                [
+                    server.state.total_requests_in_system
+                    for server in servers
+                ],
+                total_context_observations,
+                self.alpha,
             )
-            optimistic_service_time = max(
-                mean_service_time - bonus,
-                minimum_service_time,
-            )
-            predicted_latency = (
-                server.state.total_requests_in_system + 1
-            ) * optimistic_service_time
-            if predicted_latency < best_predicted_latency:
-                selected_index = index
-                best_predicted_latency = predicted_latency
+        else:
+            alpha = self.alpha
+            log_total_context_observations = log(total_context_observations)
+            estimated_mean_service_times = self._estimated_mean_service_times
+            minimum_service_time = self._MINIMUM_SERVICE_TIME
+            selected_index = 0
+            best_predicted_latency = float("inf")
+            for index, server in enumerate(servers):
+                observation_count = observation_counts[index][workload_index]
+                mean_service_time = estimated_mean_service_times[index][workload_index]
+                bonus = alpha * sqrt(
+                    2.0 * log_total_context_observations / observation_count
+                )
+                optimistic_service_time = max(
+                    mean_service_time - bonus,
+                    minimum_service_time,
+                )
+                predicted_latency = (
+                    server.state.total_requests_in_system + 1
+                ) * optimistic_service_time
+                if predicted_latency < best_predicted_latency:
+                    selected_index = index
+                    best_predicted_latency = predicted_latency
 
         return self._record_selection(selected_index, request, workload_index)
 

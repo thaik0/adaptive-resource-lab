@@ -573,6 +573,101 @@ complexity. The clear future target, if profiling continues to show this loop
 dominant, is low-level acceleration of the intentionally retained full scan,
 not approximate routing.
 
+### Phase IV: isolated native candidate scoring
+
+Phase IV follows the evidence chain rather than rewriting a working simulator:
+
+```text
+stress benchmark
+        ↓
+event-driven queue-state advancement
+        ↓
+candidate selection dominates at large server counts
+        ↓
+exact pruning/indexing investigated and rejected
+        ↓
+retain exhaustive rule; isolate its numeric scan in C++
+```
+
+The C++ boundary is intentionally narrow and stateless:
+
+```text
+Python-owned policy matrices and visible ServerState
+        ↓  build primitive numeric lists
+means, observation counts, outstanding counts, N_c, alpha
+        ↓
+C++ exact exhaustive scan
+        ↓  best server sequence index
+Python records selection and later processes delayed feedback
+```
+
+The native function is exposed through
+`native_select_server_index(means, observation_counts, outstanding_counts,
+total_context_observations, alpha) -> int`. It has no `Request`, `Server`,
+workload enum, dictionary, completion event, or mutable policy object in its
+signature. The policy invokes it only after the existing contextual cold start
+and pending-feedback fallback have finished. It continues to own selection
+counts, pending request contexts, `observe`, `reset`, diagnostics, and all
+simulation behavior.
+
+For direct public calls, the extension validates equal nonempty sequence
+lengths, positive observation counts and total observations, nonnegative
+outstanding counts and alpha, and finite nonnegative means. The normal policy
+path has already established those invariants, so it deliberately avoids a
+redundant Python validation pass. Calls still cross three newly created Python
+lists per normal selection; the pybind11 binding reads their primitive values
+directly during validation and scoring and does not construct a persistent
+native policy or C++ vectors. This is a correctness-first baseline: argument
+preparation and scalar conversion are intentionally measured before changing
+data ownership.
+
+The C++ code uses `double`, `std::log`, `std::sqrt`, the same `1e-9` floor,
+and the same arithmetic order as Python:
+
+```text
+bonus_i = alpha × sqrt(2 × log(N_c) / n_i)
+optimistic_i = max(mean_i - bonus_i, 1e-9)
+score_i = (outstanding_i + 1) × optimistic_i
+```
+
+It updates the winner only for `score_i < best_score`, preserving the first
+server in sequence for exact ties. It does not enable fast-math or other
+unsafe floating-point optimizations. The default backend is still
+`backend="python"`; `backend="native"` is explicit and raises a clear error
+when the optional extension was not built. This keeps canonical experiment
+configuration and its default outputs unchanged.
+
+The build uses setuptools plus the lightweight `pybind11` build dependency,
+with no separate native build system. A normal editable install builds the
+optional C++17 extension when a compiler is available. The extension is marked
+optional so the pure-Python package remains understandable and usable on an
+environment without a working native toolchain. Native-only tests skip with an
+explicit reason in that case.
+
+Parity is tested at three levels. The direct kernel is compared with an
+independent exact Python selector over deterministic generated states for 3,
+10, 30, and 100 servers across all three workload classes, plus ties, near
+ties, floor cases, uncertainty choices, and congestion. Policy-level tests
+compare selected index, selection and observation counts, means, pending
+contexts, diagnostics, feedback updates, and reset state. Simulator-level
+tests compare assignment traces, start/completion times, queue delays,
+successes, metrics, final visible state, and final policy diagnostics for a
+small heterogeneous scenario and a larger multi-server scenario. A controlled
+native-only check runs all 20 canonical contextual trials and requires their
+scientific results to equal the default Python backend. Spawned workers import
+the extension independently; there is no mutable native state to share.
+
+Two separate measurements keep the decision honest. The focused kernel
+benchmark uses deterministic prepared inputs at 3, 10, 30, 100, and 300
+servers and includes full Python-call-to-C++-return time. The end-to-end native
+stress benchmark uses the existing 60,000-request, 10-trial, one-worker
+workload at 3, 10, 30, and 100 servers and compares only otherwise-identical
+Python and native policies. A kernel speedup alone is insufficient: the native
+backend earns its maintenance cost only if the end-to-end measurement improves
+materially at meaningful server counts. The next possible milestone, only if
+that measurement warrants it, is profiling list preparation and boundary cost;
+it is not moving simulator or policy state into C++ by default.
+
 ## Delayed feedback
 
 A policy cannot learn a request's service time when it assigns that request:

@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from adaptive_resource_lab import native as native_module
 from adaptive_resource_lab import (
     ContextualQueueAwareUCBPolicy,
     EpsilonGreedyPolicy,
@@ -845,8 +846,33 @@ def test_contextual_queue_aware_ucb_accepts_default_and_zero_alpha() -> None:
     default_policy = ContextualQueueAwareUCBPolicy()
 
     assert default_policy.alpha == 1.0
+    assert default_policy.backend == "python"
     assert default_policy.candidate_evaluation_diagnostics is None
     assert ContextualQueueAwareUCBPolicy(alpha=0.0).alpha == 0.0
+
+
+@pytest.mark.parametrize("backend", ("auto", "cpp", "", 0))
+def test_contextual_queue_aware_ucb_rejects_unknown_backends(backend: object) -> None:
+    with pytest.raises(ValueError, match="backend"):
+        ContextualQueueAwareUCBPolicy(backend=backend)  # type: ignore[arg-type]
+
+
+def test_contextual_queue_aware_ucb_rejects_explicit_native_without_extension(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("adaptive_resource_lab.policies.NATIVE_AVAILABLE", False)
+
+    with pytest.raises(RuntimeError, match="native Contextual Queue-Aware UCB"):
+        ContextualQueueAwareUCBPolicy(backend="native")
+
+
+def test_native_wrapper_raises_instead_of_silently_falling_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(native_module, "NATIVE_AVAILABLE", False)
+
+    with pytest.raises(RuntimeError, match="native Contextual Queue-Aware UCB"):
+        native_module.native_select_server_index([1.0], [1], [0], 1, 0.0)
 
 
 @pytest.mark.parametrize("value", (0, 1, "yes", None))

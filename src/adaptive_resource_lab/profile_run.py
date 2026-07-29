@@ -78,6 +78,7 @@ def run_profile(
     server_count: int = DEFAULT_PROFILE_SERVER_COUNT,
     output_directory: Path = PROFILE_OUTPUT_DIR,
     print_output: bool = True,
+    contextual_backend: str = "python",
 ) -> ProfileRunResult:
     """Profile serial task construction through ordered result collection.
 
@@ -100,10 +101,15 @@ def run_profile(
     profiler.enable()
     try:
         tasks = (
-            build_benchmark_trial_tasks(request_count, trial_count)
+            build_benchmark_trial_tasks(
+                request_count, trial_count, contextual_backend=contextual_backend
+            )
             if server_count == 3
             else build_stress_benchmark_trial_tasks(
-                request_count, trial_count, server_count
+                request_count,
+                trial_count,
+                server_count,
+                contextual_backend=contextual_backend,
             )
         )
         trial_results = tuple(execute_trial_tasks(tasks, workers=PROFILE_WORKER_COUNT))

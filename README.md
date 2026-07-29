@@ -80,6 +80,14 @@ python3 experiments/run_regime_change.py
 python3 experiments/run_heterogeneous.py
 ```
 
+The normal editable install also attempts to build one small optional C++17
+extension through `pybind11`. It accelerates only Contextual Queue-Aware UCB's
+normal-path numeric candidate scan; the default policy backend remains Python.
+No manual compiler command is needed. A C++17 compiler is required to use the
+optional `backend="native"`; if that extension is unavailable, ordinary
+pure-Python policies and experiments remain usable and an explicit native
+request raises a clear error.
+
 ### Config-driven runs
 
 Canonical experiment scripts remain convenient entry points. JSON configs make
@@ -227,6 +235,25 @@ arl profile --requests 60000 --trials 1 --servers 100
 Raw `cProfile` data and a readable `pstats` summary are written to the ignored
 local `profiles/` directory. Profile results are machine-dependent and are
 intended to guide later investigation, not to establish a fixed ranking.
+
+### Optional native scoring kernel
+
+Phase IV adds a deliberately narrow, opt-in C++ implementation of the exact
+Contextual Queue-Aware UCB full scan. Python still owns the simulator, policy
+state, delayed feedback, metrics, and experiments. On the policy's already
+valid normal path it creates three primitive lists (contextual means,
+observation counts, and visible outstanding counts), calls the stateless
+native kernel, receives a sequence index, and completes all bookkeeping in
+Python. The extension validates direct calls safely; the policy does not add a
+second Python validation pass.
+
+The default remains `backend="python"`. `backend="native"` is an explicit
+measurement and parity path rather than a silent change to canonical runs.
+Native-specific measurement helpers live in
+`adaptive_resource_lab.native_benchmark`: `run_kernel_benchmark()` includes
+the full Python-call-to-native-return cost, and
+`run_native_stress_benchmark()` compares unchanged serial stress simulations.
+Their results are local machine measurements, not canonical scientific output.
 
 The public package supports direct use as well:
 

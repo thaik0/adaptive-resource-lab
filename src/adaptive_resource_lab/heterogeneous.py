@@ -29,7 +29,7 @@ from .models import (
     WorkloadClass,
     WorkloadServiceProfile,
 )
-from .policies import RoutingPolicy
+from .policies import ContextualQueueAwareUCBPolicy, RoutingPolicy
 from .policy_registry import HETEROGENEOUS_POLICY_IDENTIFIERS, policy_definition
 from .simulator import Simulator
 
@@ -52,10 +52,17 @@ HETEROGENEOUS_POLICY_NAMES = tuple(
 )
 
 
-def build_heterogeneous_policy(policy_name: str) -> RoutingPolicy:
-    """Build one existing policy or the contextual policy for this scenario."""
+def build_heterogeneous_policy(
+    policy_name: str, *, contextual_backend: str = "python"
+) -> RoutingPolicy:
+    """Build one existing policy or the contextual policy for this scenario.
+
+    Canonical callers leave ``contextual_backend`` at ``"python"``. The
+    internal override exists solely for controlled parity and performance
+    measurement of the optional native scoring kernel.
+    """
     if policy_name == CONTEXTUAL_QUEUE_AWARE_UCB_NAME:
-        return policy_definition("contextual_queue_aware_ucb").factory()
+        return ContextualQueueAwareUCBPolicy(alpha=1.0, backend=contextual_backend)
     return build_policy(policy_name)
 
 
@@ -329,6 +336,7 @@ def run_trial(
     requests: Sequence[Request] | None = None,
     request_count: int = DEFAULT_REQUEST_COUNT,
     workload_seed: int = DEFAULT_WORKLOAD_SEED,
+    contextual_backend: str = "python",
 ) -> TrialResult:
     """Run one independently seeded policy trial against a fixed workload.
 
@@ -347,7 +355,11 @@ def run_trial(
 
     collector = MetricsCollector()
     outcomes = Simulator(
-        build_server_configs(), policy=build_heterogeneous_policy(policy_name), seed=seed
+        build_server_configs(),
+        policy=build_heterogeneous_policy(
+            policy_name, contextual_backend=contextual_backend
+        ),
+        seed=seed,
     ).run(workload, metrics_collector=collector)
     overall = collector.summary()
     class_metrics = _summarize_workload_classes(outcomes, requests_by_id)
@@ -415,6 +427,7 @@ def run_stress_trial(
     request_count: int,
     server_count: int,
     workload_seed: int = DEFAULT_WORKLOAD_SEED,
+    contextual_backend: str = "python",
 ) -> StressTrialResult:
     """Run one larger-pool simulation and retain only routing validation data.
 
@@ -426,7 +439,9 @@ def run_stress_trial(
     workload = build_requests(request_count, workload_seed=workload_seed)
     outcomes = Simulator(
         server_configs,
-        policy=build_heterogeneous_policy(policy_name),
+        policy=build_heterogeneous_policy(
+            policy_name, contextual_backend=contextual_backend
+        ),
         seed=seed,
     ).run(workload)
     server_ids = tuple(config.server_id for config in server_configs)
@@ -454,6 +469,7 @@ def run_trials(
     policy_names: Sequence[str] = HETEROGENEOUS_POLICY_NAMES,
     seeds: Sequence[int] = DEFAULT_TRIAL_SEEDS,
     requests: Sequence[Request] | None = None,
+    contextual_backend: str = "python",
 ) -> list[TrialResult]:
     """Run each canonical policy against identical arrivals and trial seeds."""
     workload = build_requests() if requests is None else list(requests)
@@ -461,7 +477,13 @@ def run_trials(
     for policy_name in policy_names:
         for trial, seed in enumerate(seeds):
             results.append(
-                run_trial(policy_name, seed, trial=trial, requests=workload)
+                run_trial(
+                    policy_name,
+                    seed,
+                    trial=trial,
+                    requests=workload,
+                    contextual_backend=contextual_backend,
+                )
             )
     return results
 

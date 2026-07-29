@@ -213,6 +213,7 @@ def build_benchmark_trial_tasks(
     trial_count: int,
     *,
     workload_seed: int = DEFAULT_WORKLOAD_SEED,
+    contextual_backend: str = "python",
 ) -> tuple[TrialTask, ...]:
     """Build deterministic contextual heterogeneous trials for one scale."""
     _validate_request_count(request_count)
@@ -230,6 +231,7 @@ def build_benchmark_trial_tasks(
             seed_order=seed,
             request_count=request_count,
             workload_seed=workload_seed,
+            contextual_backend=contextual_backend,
         )
         for seed in range(trial_count)
     )
@@ -241,6 +243,7 @@ def build_stress_benchmark_trial_tasks(
     server_count: int,
     *,
     workload_seed: int = DEFAULT_WORKLOAD_SEED,
+    contextual_backend: str = "python",
 ) -> tuple[TrialTask, ...]:
     """Build deterministic larger-pool contextual trials for one scale."""
     _validate_request_count(request_count)
@@ -261,6 +264,7 @@ def build_stress_benchmark_trial_tasks(
             request_count=request_count,
             workload_seed=workload_seed,
             server_count=server_count,
+            contextual_backend=contextual_backend,
         )
         for seed in range(trial_count)
     )

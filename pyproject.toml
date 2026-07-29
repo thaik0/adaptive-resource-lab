@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=68", "pybind11>=2.12"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -14,7 +14,7 @@ dependencies = ["matplotlib>=3.8"]
 arl = "adaptive_resource_lab.cli:main"
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
+dev = ["pytest>=8.0", "pybind11>=2.12"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

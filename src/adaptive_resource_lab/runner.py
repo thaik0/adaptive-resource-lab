@@ -38,9 +38,10 @@ T = TypeVar("T", bound=TrialResult)
 class TrialTask:
     """One independent trial and its requested presentation order.
 
-    ``request_count``, ``workload_seed``, and ``server_count`` are internal
-    overrides used by the performance benchmark. Configured experiment tasks
-    leave them as ``None``, preserving every scenario's canonical defaults.
+    ``request_count``, ``workload_seed``, ``server_count``, and
+    ``contextual_backend`` are internal overrides used by performance and
+    native-equivalence measurement. Configured experiment tasks retain their
+    default values, preserving every scenario's canonical defaults.
     """
 
     experiment: str
@@ -51,6 +52,7 @@ class TrialTask:
     request_count: int | None = None
     workload_seed: int | None = None
     server_count: int | None = None
+    contextual_backend: str = "python"
 
 
 @dataclass(frozen=True)
@@ -236,7 +238,11 @@ def _run_trial_task(task: TrialTask) -> _CompletedTrial:
         if task.workload_seed is not None:
             heterogeneous_arguments["workload_seed"] = task.workload_seed
         result = heterogeneous.run_trial(
-            policy_name, task.seed, trial=task.seed_order, **heterogeneous_arguments
+            policy_name,
+            task.seed,
+            trial=task.seed_order,
+            contextual_backend=task.contextual_backend,
+            **heterogeneous_arguments,
         )
     elif task.experiment == "heterogeneous_stress":
         if task.request_count is None or task.workload_seed is None:
@@ -249,6 +255,7 @@ def _run_trial_task(task: TrialTask) -> _CompletedTrial:
             request_count=task.request_count,
             server_count=task.server_count,
             workload_seed=task.workload_seed,
+            contextual_backend=task.contextual_backend,
         )
     else:
         raise ValueError(f"unsupported experiment {task.experiment!r}")
