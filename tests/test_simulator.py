@@ -1,16 +1,18 @@
 from __future__ import annotations
 
-from collections import Counter
-import inspect
+from heapq import heappop, heappush
 import random
 from collections.abc import Sequence
 
 import pytest
+import adaptive_resource_lab.simulator as simulator_module
 
 from adaptive_resource_lab import (
+    ContextualQueueAwareUCBPolicy,
     EpsilonGreedyPolicy,
     LeastLoadedPolicy,
     MetricsCollector,
+    QueueAwareUCBPolicy,
     RandomPolicy,
     Request,
     RequestOutcome,
@@ -20,6 +22,7 @@ from adaptive_resource_lab import (
     ServiceTimeChange,
     Simulator,
     UCBPolicy,
+    WorkloadClass,
     WorkloadServiceProfile,
 )
 
@@ -197,6 +200,60 @@ class RecordingUCBPolicy(UCBPolicy):
         return super().select_server(request, servers, rng)
 
 
+class FixedServiceRandom:
+    """Minimal deterministic RNG for completion-event timing tests."""
+
+    def __init__(self, seed: int | None = None, *, service_time: float = 5.0) -> None:
+        self.service_time = service_time
+
+    def expovariate(self, rate: float) -> float:
+        return self.service_time
+
+    def random(self) -> float:
+        return 0.5
+
+
+def _run_refresh_all_reference(
+    simulator: Simulator,
+    requests: Sequence[Request],
+    metrics_collector: MetricsCollector,
+) -> list[RequestOutcome]:
+    """Execute the pre-Phase-III all-server-refresh lifecycle for comparison."""
+    simulator._validate_servers()
+    simulator._validate_request_ids(requests)
+    simulator._reset_for_run()
+
+    outcomes: list[RequestOutcome] = []
+    pending_feedback: list[tuple[float, int, RequestOutcome]] = []
+    feedback_sequence = 0
+    for request in sorted(requests, key=lambda item: item.arrival_time):
+        while pending_feedback and pending_feedback[0][0] <= request.arrival_time:
+            _, _, completed_outcome = heappop(pending_feedback)
+            simulator._observe(completed_outcome)
+
+        simulator._apply_pending_service_time_changes(request.arrival_time)
+        for server in simulator.servers:
+            server.refresh_state(request.arrival_time)
+        server_index = simulator.policy.select_server(
+            request, simulator.servers, simulator._rng
+        )
+        outcome = simulator.servers[server_index].process(
+            request, simulator._rng, state_is_current=True
+        )
+        metrics_collector.record(outcome)
+        outcomes.append(outcome)
+        heappush(
+            pending_feedback,
+            (outcome.completion_time, feedback_sequence, outcome),
+        )
+        feedback_sequence += 1
+
+    while pending_feedback:
+        _, _, completed_outcome = heappop(pending_feedback)
+        simulator._observe(completed_outcome)
+    return outcomes
+
+
 def test_invalid_policy_returned_index_is_rejected() -> None:
     simulator = Simulator([make_config(0)], InvalidIndexPolicy(), seed=25)
 
@@ -204,7 +261,7 @@ def test_invalid_policy_returned_index_is_rejected() -> None:
         simulator.run([Request(request_id=1, arrival_time=0.0)])
 
 
-def test_policies_observe_all_server_queues_refreshed_at_each_arrival() -> None:
+def test_policies_observe_all_server_queues_current_at_each_arrival() -> None:
     seed = 32
     first_completion_time = random.Random(seed).expovariate(1.0)
     policy = QueueStateRecordingPolicy()
@@ -225,29 +282,236 @@ def test_policies_observe_all_server_queues_refreshed_at_each_arrival() -> None:
     ]
 
 
-def test_simulator_does_not_repeat_the_selected_server_pre_assignment_refresh(
+def test_simulator_uses_completion_events_without_calling_refresh_state(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The simulator's all-server routing refresh satisfies ``process`` first."""
-    refresh_calls: Counter[str] = Counter()
-    original_refresh_state = Server.refresh_state
+    """The event-driven path owns completion visibility without polling."""
+    seed = 52
+    first_completion_time = random.Random(seed).expovariate(1.0)
+    completed_server_ids: list[int] = []
+    original_complete_one = Server.complete_one
 
-    def record_refresh_state(server: Server, current_time: float) -> None:
-        caller = inspect.currentframe().f_back
-        assert caller is not None
-        refresh_calls[caller.f_code.co_name] += 1
-        original_refresh_state(server, current_time)
+    def fail_refresh_state(server: Server, current_time: float) -> None:
+        raise AssertionError("Simulator.run must not call Server.refresh_state")
 
-    monkeypatch.setattr(Server, "refresh_state", record_refresh_state)
-    simulator = Simulator([make_config(0), make_config(1)], RoundRobinPolicy(), seed=52)
+    def record_complete_one(server: Server) -> None:
+        completed_server_ids.append(server.config.server_id)
+        original_complete_one(server)
+
+    monkeypatch.setattr(Server, "refresh_state", fail_refresh_state)
+    monkeypatch.setattr(Server, "complete_one", record_complete_one)
+    simulator = Simulator([make_config(0), make_config(1)], RoundRobinPolicy(), seed=seed)
 
     simulator.run(
-        [Request(request_id=index, arrival_time=float(index)) for index in range(3)]
+        [
+            Request(request_id=0, arrival_time=0.0),
+            Request(request_id=1, arrival_time=first_completion_time),
+        ]
     )
 
-    # Two servers are refreshed before each decision. ``process`` refreshes
-    # only after recording its assignment, so the following arrival observes it.
-    assert refresh_calls == {"run": 6, "process": 3}
+    assert completed_server_ids == [0]
+
+
+@pytest.mark.parametrize(
+    ("service_time", "expected_state"),
+    [
+        (2.0, (0, 0)),
+        (5.0, (0, 0)),
+        (6.0, (1, 0)),
+    ],
+    ids=("before-arrival", "at-arrival", "after-arrival"),
+)
+def test_completion_events_respect_arrival_visibility_boundaries(
+    monkeypatch: pytest.MonkeyPatch,
+    service_time: float,
+    expected_state: tuple[int, int],
+) -> None:
+    monkeypatch.setattr(
+        simulator_module.random,
+        "Random",
+        lambda seed: FixedServiceRandom(seed, service_time=service_time),
+    )
+    policy = QueueStateRecordingPolicy()
+    simulator = Simulator([make_config(0)], policy, seed=1)
+
+    simulator.run(
+        [
+            Request(request_id=0, arrival_time=0.0),
+            Request(request_id=1, arrival_time=5.0),
+        ]
+    )
+
+    assert policy.observations == [((0, 0),), (expected_state,)]
+
+
+def test_multiple_equal_time_completion_events_are_stable_and_visible(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        simulator_module.random,
+        "Random",
+        FixedServiceRandom,
+    )
+    completed_server_ids: list[int] = []
+    original_complete_one = Server.complete_one
+
+    def record_complete_one(server: Server) -> None:
+        completed_server_ids.append(server.config.server_id)
+        original_complete_one(server)
+
+    monkeypatch.setattr(Server, "complete_one", record_complete_one)
+    simulator = Simulator([make_config(0), make_config(1)], RoundRobinPolicy(), seed=1)
+
+    outcomes = simulator.run(
+        [
+            Request(request_id=0, arrival_time=0.0),
+            Request(request_id=1, arrival_time=0.0),
+            Request(request_id=2, arrival_time=5.0),
+        ]
+    )
+
+    assert [outcome.server_id for outcome in outcomes] == [0, 1, 0]
+    assert completed_server_ids == [0, 1]
+
+
+def test_multiple_completions_on_one_server_are_all_visible_at_an_arrival(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        simulator_module.random,
+        "Random",
+        FixedServiceRandom,
+    )
+    policy = QueueStateRecordingPolicy()
+    simulator = Simulator([make_config(0)], policy, seed=1)
+
+    simulator.run(
+        [
+            Request(request_id=0, arrival_time=0.0),
+            Request(request_id=1, arrival_time=0.0),
+            Request(request_id=2, arrival_time=10.0),
+        ]
+    )
+
+    assert policy.observations == [((0, 0),), ((1, 0),), ((0, 0),)]
+
+
+def test_long_queue_completion_events_restore_capacity_one_visible_load(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(simulator_module.random, "Random", FixedServiceRandom)
+    policy = QueueStateRecordingPolicy()
+    simulator = Simulator([make_config(0)], policy, seed=1)
+
+    simulator.run(
+        [
+            *(Request(request_id=index, arrival_time=0.0) for index in range(4)),
+            Request(request_id=4, arrival_time=20.0),
+        ]
+    )
+
+    assert policy.observations == [
+        ((0, 0),),
+        ((1, 0),),
+        ((1, 1),),
+        ((1, 2),),
+        ((0, 0),),
+    ]
+
+
+def test_empty_completion_event_heap_needs_no_special_handling() -> None:
+    policy = QueueStateRecordingPolicy()
+    Simulator([make_config(0)], policy, seed=1).run(
+        [Request(request_id=0, arrival_time=0.0)]
+    )
+
+    assert policy.observations == [((0, 0),)]
+
+
+def test_final_pending_completion_events_do_not_advance_server_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(simulator_module.random, "Random", FixedServiceRandom)
+    simulator = Simulator([make_config(0)], RoundRobinPolicy(), seed=1)
+
+    simulator.run([Request(request_id=0, arrival_time=0.0)])
+
+    # Feedback still flushes after the workload, but the legacy run contract
+    # leaves queue visibility at the final routing time.
+    assert simulator.servers[0].state.total_requests_in_system == 1
+
+
+@pytest.mark.parametrize(
+    "policy_factory",
+    [
+        pytest.param(RandomPolicy, id="random"),
+        pytest.param(RoundRobinPolicy, id="round-robin"),
+        pytest.param(LeastLoadedPolicy, id="least-loaded"),
+        pytest.param(lambda: UCBPolicy(alpha=0.5), id="ucb"),
+        pytest.param(lambda: QueueAwareUCBPolicy(alpha=0.5), id="queue-aware-ucb"),
+        pytest.param(
+            lambda: ContextualQueueAwareUCBPolicy(alpha=0.5),
+            id="contextual-queue-aware-ucb",
+        ),
+    ],
+)
+def test_event_driven_execution_matches_refresh_all_reference(
+    policy_factory: object,
+) -> None:
+    """Lock observable behavior to the Phase-II all-server-refresh model."""
+    configs = [
+        ServerConfig(0, 0.7, 0.2, 0.0),
+        ServerConfig(1, 1.1, 0.3, 0.0),
+        ServerConfig(2, 1.5, 0.4, 0.0),
+    ]
+    requests = [
+        Request(
+            request_id=index,
+            arrival_time=arrival_time,
+            workload_class=(
+                WorkloadClass.SMALL,
+                WorkloadClass.MEDIUM,
+                WorkloadClass.LARGE,
+            )[index % 3],
+        )
+        for index, arrival_time in enumerate(
+            (0.0, 0.0, 0.25, 0.75, 1.0, 1.0, 1.75, 2.5, 3.0, 4.0)
+        )
+    ]
+    event_policy = policy_factory()  # type: ignore[operator]
+    reference_policy = policy_factory()  # type: ignore[operator]
+    event_metrics = MetricsCollector()
+    reference_metrics = MetricsCollector()
+    service_time_changes = [
+        ServiceTimeChange(time=1.0, server_id=1, new_mean_service_time=0.4)
+    ]
+    event_simulator = Simulator(
+        configs,
+        event_policy,
+        seed=59,
+        service_time_changes=service_time_changes,
+    )
+    reference_simulator = Simulator(
+        configs,
+        reference_policy,
+        seed=59,
+        service_time_changes=service_time_changes,
+    )
+
+    event_outcomes = event_simulator.run(requests, metrics_collector=event_metrics)
+    reference_outcomes = _run_refresh_all_reference(
+        reference_simulator, requests, reference_metrics
+    )
+
+    assert event_outcomes == reference_outcomes
+    assert event_metrics.summary() == reference_metrics.summary()
+    assert [server.state for server in event_simulator.servers] == [
+        server.state for server in reference_simulator.servers
+    ]
+    assert [server.next_available_time for server in event_simulator.servers] == [
+        server.next_available_time for server in reference_simulator.servers
+    ]
+    assert event_policy.__dict__ == reference_policy.__dict__
 
 
 def test_policy_feedback_arrives_at_or_before_the_next_request_arrival() -> None:

@@ -34,6 +34,10 @@ can see the current queue state, but learning policies receive a request's
 service-time result only after it completes. Fixed request ordering and seeded
 trials make the comparisons reproducible.
 
+Server load advances through scheduled completion events, so a routing decision
+processes only completions that have become visible rather than polling every
+server on every arrival.
+
 ## Policies implemented
 
 | Policy | Decision rule | Main tradeoff |

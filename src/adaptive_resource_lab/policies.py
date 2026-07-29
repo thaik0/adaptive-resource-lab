@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import dataclass
 from math import isfinite, log, sqrt
 import random
 from collections.abc import Sequence
@@ -10,6 +11,68 @@ from typing import Protocol
 
 from .models import Request, RequestOutcome, WorkloadClass
 from .server import Server
+
+
+@dataclass(frozen=True)
+class CandidateEvaluationDiagnostics:
+    """Summary of normal-path contextual candidate scoring.
+
+    The contextual policy records this only when explicitly requested.  A
+    normal-path selection scores every server after contextual cold start and
+    pending-feedback fallback have finished; those preliminary scans are not
+    candidate-score evaluations.
+    """
+
+    normal_path_selections: int
+    total_candidate_evaluations: int
+    mean_candidate_evaluations: float
+    p95_candidate_evaluations: int
+    max_candidate_evaluations: int
+
+
+class _CandidateEvaluationAccumulator:
+    """Keep opt-in candidate-score diagnostics without retaining every sample."""
+
+    def __init__(self) -> None:
+        self.normal_path_selections = 0
+        self.total_candidate_evaluations = 0
+        self.max_candidate_evaluations = 0
+        self._histogram: dict[int, int] = {}
+
+    def record(self, candidate_evaluations: int) -> None:
+        """Record one completed normal-path candidate scan."""
+        self.normal_path_selections += 1
+        self.total_candidate_evaluations += candidate_evaluations
+        self.max_candidate_evaluations = max(
+            self.max_candidate_evaluations, candidate_evaluations
+        )
+        self._histogram[candidate_evaluations] = (
+            self._histogram.get(candidate_evaluations, 0) + 1
+        )
+
+    def snapshot(self) -> CandidateEvaluationDiagnostics:
+        """Return a compact immutable summary using nearest-rank p95."""
+        if self.normal_path_selections == 0:
+            return CandidateEvaluationDiagnostics(0, 0, 0.0, 0, 0)
+
+        p95_rank = (95 * self.normal_path_selections + 99) // 100
+        cumulative_count = 0
+        p95_candidate_evaluations = 0
+        for candidate_evaluations in sorted(self._histogram):
+            cumulative_count += self._histogram[candidate_evaluations]
+            if cumulative_count >= p95_rank:
+                p95_candidate_evaluations = candidate_evaluations
+                break
+
+        return CandidateEvaluationDiagnostics(
+            normal_path_selections=self.normal_path_selections,
+            total_candidate_evaluations=self.total_candidate_evaluations,
+            mean_candidate_evaluations=(
+                self.total_candidate_evaluations / self.normal_path_selections
+            ),
+            p95_candidate_evaluations=p95_candidate_evaluations,
+            max_candidate_evaluations=self.max_candidate_evaluations,
+        )
 
 
 class RoutingPolicy(Protocol):
@@ -426,11 +489,16 @@ class ContextualQueueAwareUCBPolicy:
         WorkloadClass.LARGE,
     )
 
-    def __init__(self, alpha: float = 1.0) -> None:
+    def __init__(
+        self, alpha: float = 1.0, *, collect_candidate_evaluations: bool = False
+    ) -> None:
         if not isfinite(alpha) or alpha < 0.0:
             raise ValueError("alpha must be finite and greater than or equal to 0.0")
+        if not isinstance(collect_candidate_evaluations, bool):
+            raise TypeError("collect_candidate_evaluations must be a boolean")
 
         self.alpha = alpha
+        self._collect_candidate_evaluations = collect_candidate_evaluations
         self.reset()
 
     @property
@@ -463,6 +531,18 @@ class ContextualQueueAwareUCBPolicy:
             for request_id, workload_index in self._pending_request_context.items()
         }
 
+    @property
+    def candidate_evaluation_diagnostics(self) -> CandidateEvaluationDiagnostics | None:
+        """Return opt-in normal-path candidate-score diagnostics, if enabled.
+
+        This is deliberately separate from simulation metrics and experiment
+        artifacts.  It exists to measure selector work without changing a
+        canonical scientific-result schema.
+        """
+        if self._candidate_evaluation_accumulator is None:
+            return None
+        return self._candidate_evaluation_accumulator.snapshot()
+
     def reset(self) -> None:
         """Clear contextual assignments and estimates while retaining ``alpha``."""
         # These matrices are indexed as [server sequence index][workload class
@@ -474,6 +554,11 @@ class ContextualQueueAwareUCBPolicy:
         self._observation_counts: list[list[int]] = []
         self._estimated_mean_service_times: list[list[float]] = []
         self._pending_request_context: dict[int, int] = {}
+        self._candidate_evaluation_accumulator = (
+            _CandidateEvaluationAccumulator()
+            if self._collect_candidate_evaluations
+            else None
+        )
 
     def select_server(
         self,
@@ -523,6 +608,9 @@ class ContextualQueueAwareUCBPolicy:
         log_total_context_observations = log(total_context_observations)
         estimated_mean_service_times = self._estimated_mean_service_times
         minimum_service_time = self._MINIMUM_SERVICE_TIME
+        diagnostics = self._candidate_evaluation_accumulator
+        if diagnostics is not None:
+            diagnostics.record(len(servers))
         selected_index = 0
         best_predicted_latency = float("inf")
         for index, server in enumerate(servers):

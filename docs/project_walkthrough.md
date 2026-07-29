@@ -29,7 +29,8 @@ regime change, and when server quality depends on workload type.
 - `Server` owns one FIFO queue and samples service time and success for new
   assignments.
 - `Simulator` orders arrivals, delivers delayed feedback, applies hidden
-  environment changes, refreshes visible queues, and calls a routing policy.
+  environment changes, advances visible queues from completion events, and
+  calls a routing policy.
 - Routing policies choose a server index from visible server state. Learning
   policies update only from completed `RequestOutcome` values.
 - `MetricsCollector` records streaming outcomes and produces latency, queue,
@@ -226,11 +227,11 @@ artifacts.
 
 Why server count matters is straightforward. With three servers, one request
 scores three candidates. With 100 servers, that same request may need to score
-100 candidates, while the simulator also refreshes visible queue state for the
-larger pool. The existing selection path suggests that candidate work may grow
-with both requests and candidates, but the stress benchmark measures whether
-that expectation is actually visible on a machine. It does not claim a
-theoretical complexity result from the table alone.
+100 candidates. Before Phase III, the simulator also refreshed visible queue
+state for every server at every arrival. The existing selection path suggests
+that candidate work may grow with both requests and candidates, but the stress
+benchmark measures whether that expectation is actually visible on a machine.
+It does not claim a theoretical complexity result from the table alone.
 
 For a focused large-pool call breakdown, the existing profile command accepts
 the same deterministic server-count extension:
@@ -243,6 +244,49 @@ This profile remains a measurement tool. It helps answer whether policy
 candidate evaluation, queue-state refresh, or another simulator component has
 become the dominant cost before any further optimization or systems-language
 decision is made.
+
+### Event-driven queue-state advancement
+
+The first queue-state implementation favored simplicity. At every arrival it
+asked every server to discard any completion timestamps at or before the
+arrival time:
+
+```text
+arrival
+    ↓
+refresh every server
+    ↓
+route using refreshed visible state
+```
+
+That behavior is straightforward and correct, but stress measurements with
+larger pools showed that it repeated work for servers whose state had not
+changed. The simulator now keeps a small completion heap owned by the
+simulator:
+
+```text
+scheduled completion heap
+        ↓
+advance due events through arrival time
+        ↓
+route using current visible state
+```
+
+Python's standard-library `heapq` keeps the earliest scheduled completion at
+the front. Every assignment adds an entry containing its completion time, a
+monotonic sequence number, and its server index. Before selection, the
+simulator removes every entry at or before the arrival time; each one decreases
+only that server's visible outstanding work. The sequence number makes
+same-time events deterministic. A completion exactly at an arrival is removed
+before the routing decision, so it no longer counts as outstanding.
+
+This was an engineering response to measurement: start with the clear polling
+model, benchmark larger pools, identify the repeated refresh work, then use
+completion events to advance only changed server state. It changes only queue
+visibility. Delayed policy feedback remains a separate completion-ordered heap
+and the capacity-one FIFO schedule remains unchanged. Candidate selection can
+still scale with the number of servers, so this does not make the entire
+simulator an event framework or establish one overall complexity bound.
 
 ### Benchmarking versus profiling
 
@@ -278,7 +322,7 @@ itself a reason to optimize.
 1. Receives the request at its `arrival_time`.
 2. Delivers outcomes that completed at or before that time to the policy.
 3. Applies due hidden service-time changes.
-4. Refreshes every server's visible queue state.
+4. Processes completion events at or before that time into visible queue state.
 5. Asks the policy to select a server.
 6. Samples the request's service time and success result.
 7. Calculates queue delay, start time, and completion time.
@@ -304,7 +348,8 @@ total latency = queue delay + service time
 ```
 
 Each server keeps one availability timestamp, so an assignment follows work
-already sent to that server. There is no event queue, priority queue,
+already sent to that server. The simulator has a narrow completion heap for
+visible-load advancement, but no generic event framework, priority queue,
 preemption, cancellation, batching, or parallel work on a server. This is easy
 to inspect, but is not a complete production-cluster model.
 
@@ -441,6 +486,92 @@ all outstanding jobs as if their service behavior matched the request now
 being routed. This milestone isolates the value of categorical contextual
 learning; future work could track queue composition without changing the
 policy's observable-information boundary.
+
+### Phase III: event-driven queues to candidate-selection investigation
+
+The Phase III performance progression is deliberately narrow:
+
+```text
+all-server queue polling
+        ↓
+event-driven completion updates
+        ↓
+contextual candidate selection becomes the dominant high-server cost
+        ↓
+investigate exact selection scaling
+```
+
+After the per-arrival all-server refresh was replaced by simulator-owned
+completion events, profiling a 100-server workload showed that the contextual
+selector, rather than queue-state maintenance, dominated time. This prompted
+an algorithmic investigation before considering lower-level acceleration.
+
+On its normal path for request context `c`, the policy first sums completed
+observations `N_c` across every server. It then visits every server in supplied
+sequence order and calculates:
+
+```text
+bonus_i,c = alpha × sqrt(2 × log(N_c) / n_i,c)
+intrinsic_i,c = max(mean_i,c - bonus_i,c, 1e-9)
+score_i,c = (visible outstanding_i + 1) × intrinsic_i,c
+```
+
+It replaces the winner only when `score_i,c` is strictly smaller, so exact ties
+select the first server in sequence. Before this path, each workload class has
+its own deterministic cold start: the first zero contextual assignment wins in
+sequence order; after every pair has an assignment, pairs still awaiting their
+first completion rotate by least contextual assignment count, then sequence
+order. Assignment increments the corresponding selection count and saves
+`request_id -> workload class` until delayed feedback arrives. A completion
+updates only its saved `(server, class)` running mean and observation count.
+`reset()` clears all these matrices and pending contexts.
+
+The score inputs have different invalidation lifetimes:
+
+- The request class selects a different column on every request.
+- The visible outstanding count changes on an assignment and when a completion
+  becomes visible.
+- A contextual mean and its `n_i,c` change when that pair's delayed
+  observation arrives.
+- `N_c` changes on every completion for class `c`, which changes the UCB bonus
+  for *every* server for that class, not just the completed server.
+
+This means a historical intrinsic ordering is not sufficient. A normally weak
+server can win when it is idle, a specialist can win for another request class,
+and a less-observed server can win through its uncertainty bonus. Queue-load
+buckets would still need an exact current ordering of these context-specific
+intrinsic values. Because `N_c` changes all their bonuses together, keeping
+that ordering current either requires reevaluating all servers after relevant
+feedback or a substantially more complicated dynamic lower-envelope structure.
+Such a structure would also need exact insert/delete updates for each queue
+load transition, preserve first-sequence tie behavior, and still has an
+`O(S)`-candidate worst case when loads occupy distinct buckets.
+
+The only simple universal lower bound is
+`score_i,c >= (visible outstanding_i + 1) × 1e-9`. It can prove that some
+queued candidates lose only after an exceptionally small best score has
+already been found; it does not materially reduce the representative workload
+and still requires discovering the visible loads. Likewise, branch-and-bound
+can safely stop only after evaluating enough candidates to establish such a
+bound, so it has no meaningful exact average-case guarantee here.
+
+The engineering decision is therefore to retain the exhaustive Python normal
+selector. An opt-in `collect_candidate_evaluations=True` diagnostic records
+only normal-path full-score work (mean, nearest-rank p95, and maximum) without
+changing canonical metrics or CSV schemas. The test suite keeps a separate
+tuple-key, full-scan `reference_select_server` oracle and compares it against
+the production selector over deterministic arbitrary states, including 3, 10,
+30, and 100 arbitrary server IDs, contexts, load patterns, observation counts,
+ties, uncertainty settings, delayed feedback, and reset behavior. In steady
+state, the exhaustive baseline records exactly `S` fully evaluated candidates
+per selection.
+
+This is not a proof that no sophisticated exact data structure can be built.
+It is a scoped conclusion: no simple exact pruning or index reduces candidate
+work without comparable global maintenance and much greater architectural
+complexity. The clear future target, if profiling continues to show this loop
+dominant, is low-level acceleration of the intentionally retained full scan,
+not approximate routing.
 
 ## Delayed feedback
 

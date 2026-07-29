@@ -26,6 +26,7 @@ class Server:
         self.state = ServerState()
         self.next_available_time = 0.0
         self._pending_completion_times: deque[float] = deque()
+        self._outstanding_requests = 0
         self._current_mean_service_time = config.mean_service_time
 
     def reset(self) -> None:
@@ -33,6 +34,7 @@ class Server:
         self.state = ServerState()
         self.next_available_time = 0.0
         self._pending_completion_times.clear()
+        self._outstanding_requests = 0
         self._current_mean_service_time = self.config.mean_service_time
 
     def apply_service_time_change(self, new_mean_service_time: float) -> None:
@@ -61,11 +63,26 @@ class Server:
             self._pending_completion_times
             and self._pending_completion_times[0] <= current_time
         ):
-            self._pending_completion_times.popleft()
+            self.complete_one()
 
-        outstanding_requests = len(self._pending_completion_times)
-        self.state.active_requests = min(outstanding_requests, 1)
-        self.state.queued_requests = max(outstanding_requests - 1, 0)
+    def complete_one(self) -> None:
+        """Make this server's earliest scheduled completion policy-visible.
+
+        The simulator calls this after removing a due completion event from
+        its heap. ``refresh_state`` uses the same method for direct callers,
+        preserving the standalone server API without letting either path
+        remove the same completion twice. Completion visibility changes only
+        active and queued load; it does not affect outcome counters, sampled
+        service times, or ``next_available_time``.
+        """
+        if not self._pending_completion_times:
+            raise RuntimeError("server has no pending completion to process")
+        if self._outstanding_requests == 0:
+            raise RuntimeError("server has no outstanding request to complete")
+
+        self._pending_completion_times.popleft()
+        self._outstanding_requests -= 1
+        self._sync_visible_load()
 
     def process(
         self,
@@ -77,15 +94,16 @@ class Server:
         """Process one request and return its simulated outcome.
 
         The request joins this server's first-come, first-served queue. Its
-        completion time remains outstanding until a later state refresh reaches
-        that time. The currently active hidden mean is used only for this new
-        assignment; a later service-time change cannot alter this outcome.
+        completion time remains outstanding until completion visibility is
+        advanced to that time. The currently active hidden mean is used only
+        for this new assignment; a later service-time change cannot alter this
+        outcome.
 
         Direct callers retain the defensive pre-assignment refresh. The
-        simulator may set ``state_is_current`` only after it has refreshed
-        every server at this request's arrival time, before routing. The
-        post-assignment refresh preserves the immediate visible state for
-        direct callers and for the simulator after its final assignment.
+        simulator may set ``state_is_current`` only after it has advanced all
+        completion events through this request's arrival time, before routing.
+        Assignment updates visible load directly, so direct callers retain an
+        immediately current state without an extra post-assignment scan.
         """
         if not state_is_current:
             self.refresh_state(request.arrival_time)
@@ -106,11 +124,12 @@ class Server:
 
         self.next_available_time = completion_time
         self._pending_completion_times.append(completion_time)
+        self._outstanding_requests += 1
+        self._sync_visible_load()
         if succeeded:
             self.state.completed_requests += 1
         else:
             self.state.failed_requests += 1
-        self.refresh_state(request.arrival_time)
 
         return RequestOutcome(
             request_id=request.request_id,
@@ -122,3 +141,8 @@ class Server:
             cost=self.config.cost_per_request,
             succeeded=succeeded,
         )
+
+    def _sync_visible_load(self) -> None:
+        """Derive capacity-one active and queued counts from outstanding work."""
+        self.state.active_requests = min(self._outstanding_requests, 1)
+        self.state.queued_requests = max(self._outstanding_requests - 1, 0)

@@ -260,6 +260,27 @@ def test_refresh_state_rejects_negative_times() -> None:
         make_server().refresh_state(-0.1)
 
 
+def test_complete_one_updates_only_visible_load() -> None:
+    server = make_server()
+    rng = FixedServiceRng([2.0, 3.0])
+    first = server.process(Request(request_id=1, arrival_time=0.0), rng)  # type: ignore[arg-type]
+    second = server.process(Request(request_id=2, arrival_time=0.0), rng)  # type: ignore[arg-type]
+    next_available_time = server.next_available_time
+
+    server.complete_one()
+
+    assert (server.state.active_requests, server.state.queued_requests) == (1, 0)
+    assert (server.state.completed_requests, server.state.failed_requests) == (2, 0)
+    assert server.next_available_time == second.completion_time == next_available_time
+
+    server.complete_one()
+
+    assert server.state.total_requests_in_system == 0
+    assert first.completion_time < second.completion_time
+    with pytest.raises(RuntimeError, match="no pending completion"):
+        server.complete_one()
+
+
 def test_queue_tracking_preserves_existing_outcome_calculations() -> None:
     server = make_server()
     expected_rng = random.Random(18)
