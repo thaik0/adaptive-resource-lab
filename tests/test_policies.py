@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from adaptive_resource_lab import native as native_module
 from adaptive_resource_lab import (
     ContextualQueueAwareUCBPolicy,
     EpsilonGreedyPolicy,
@@ -732,8 +733,8 @@ def _warm_contextual_policy(
         )
 
 
-class TupleKeyReferenceContextualPolicy:
-    """Pre-optimization tuple-key semantics used only for equivalence tests."""
+class ExhaustiveReferenceContextualPolicy:
+    """Test-only full-scan selector for contextual-policy equivalence tests."""
 
     _MINIMUM_SERVICE_TIME = 1e-9
 
@@ -748,6 +749,16 @@ class TupleKeyReferenceContextualPolicy:
         self.pending_request_contexts: dict[int, WorkloadClass] = {}
 
     def select_server(self, request: Request, servers: list[Server]) -> int:
+        """Select and update state through the independent exhaustive rule."""
+        return self.reference_select_server(request, servers)
+
+    def reference_select_server(self, request: Request, servers: list[Server]) -> int:
+        """Apply the original full scan and exact decision formulas.
+
+        This intentionally retains tuple-key state and simple loops rather
+        than sharing production helpers.  It is a test oracle, not a second
+        production selector.
+        """
         workload_class = request.workload_class
         for index, server in enumerate(servers):
             pair = (server.config.server_id, workload_class)
@@ -832,8 +843,44 @@ def test_contextual_queue_aware_ucb_rejects_negative_or_nonfinite_alpha(
 
 
 def test_contextual_queue_aware_ucb_accepts_default_and_zero_alpha() -> None:
-    assert ContextualQueueAwareUCBPolicy().alpha == 1.0
+    default_policy = ContextualQueueAwareUCBPolicy()
+
+    assert default_policy.alpha == 1.0
+    assert default_policy.backend == "python"
+    assert default_policy.candidate_evaluation_diagnostics is None
     assert ContextualQueueAwareUCBPolicy(alpha=0.0).alpha == 0.0
+
+
+@pytest.mark.parametrize("backend", ("auto", "cpp", "", 0))
+def test_contextual_queue_aware_ucb_rejects_unknown_backends(backend: object) -> None:
+    with pytest.raises(ValueError, match="backend"):
+        ContextualQueueAwareUCBPolicy(backend=backend)  # type: ignore[arg-type]
+
+
+def test_contextual_queue_aware_ucb_rejects_explicit_native_without_extension(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("adaptive_resource_lab.policies.NATIVE_AVAILABLE", False)
+
+    with pytest.raises(RuntimeError, match="native Contextual Queue-Aware UCB"):
+        ContextualQueueAwareUCBPolicy(backend="native")
+
+
+def test_native_wrapper_raises_instead_of_silently_falling_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(native_module, "NATIVE_AVAILABLE", False)
+
+    with pytest.raises(RuntimeError, match="native Contextual Queue-Aware UCB"):
+        native_module.native_select_server_index([1.0], [1], [0], 1, 0.0)
+
+
+@pytest.mark.parametrize("value", (0, 1, "yes", None))
+def test_contextual_queue_aware_ucb_requires_boolean_candidate_diagnostics(
+    value: object,
+) -> None:
+    with pytest.raises(TypeError, match="collect_candidate_evaluations"):
+        ContextualQueueAwareUCBPolicy(collect_candidate_evaluations=value)  # type: ignore[arg-type]
 
 
 def test_contextual_queue_aware_ucb_rejects_an_empty_server_collection() -> None:
@@ -896,6 +943,66 @@ def test_contextual_queue_aware_ucb_cold_starts_independently_by_workload_class(
         7: WorkloadClass.LARGE,
         8: WorkloadClass.LARGE,
     }
+
+
+def test_contextual_queue_aware_ucb_indexed_storage_supports_ten_arbitrary_server_ids() -> None:
+    server_ids = (90, 4, 81, 17, 63, 28, 55, 39, 72, 11)
+    servers = [
+        Server(ServerConfig(server_id, 1.0, 0.0, 0.0))
+        for server_id in server_ids
+    ]
+    policy = ContextualQueueAwareUCBPolicy(alpha=0.0)
+
+    request_id = 0
+    for workload_class in WorkloadClass:
+        selections = []
+        for _ in server_ids:
+            selections.append(
+                policy.select_server(
+                    _contextual_request(request_id, workload_class),
+                    servers,
+                    ForbiddenRng(),  # type: ignore[arg-type]
+                )
+            )
+            request_id += 1
+        assert selections == list(range(len(server_ids)))
+        for index, server_id in enumerate(server_ids):
+            policy.observe(
+                make_outcome(
+                    server_id,
+                    1.0 + index / 10,
+                    request_id=request_id - len(server_ids) + index,
+                )
+            )
+
+    expected_keys = {
+        (server_id, workload_class)
+        for server_id in server_ids
+        for workload_class in WorkloadClass
+    }
+    assert policy._server_ids == server_ids
+    assert policy._server_indexes_by_id == {
+        server_id: index for index, server_id in enumerate(server_ids)
+    }
+    assert len(policy._selection_counts) == len(WorkloadClass)
+    assert len(policy._observation_counts) == len(WorkloadClass)
+    assert all(len(row) == len(server_ids) for row in policy._selection_counts)
+    assert policy.selection_counts.keys() == expected_keys
+    assert policy.observation_counts.keys() == expected_keys
+    assert policy.estimated_mean_service_times.keys() == expected_keys
+    assert all(value == 1 for value in policy.selection_counts.values())
+    assert all(value == 1 for value in policy.observation_counts.values())
+
+    policy.reset()
+
+    assert policy.selection_counts == {}
+    assert policy.observation_counts == {}
+    assert policy.select_server(
+        _contextual_request(100, WorkloadClass.SMALL),
+        servers,
+        ForbiddenRng(),  # type: ignore[arg-type]
+    ) == 0
+    assert policy._server_ids == server_ids
 
 
 def test_contextual_queue_aware_ucb_uses_deterministic_pending_feedback_fallback() -> None:
@@ -1064,13 +1171,6 @@ def test_contextual_queue_aware_ucb_uncertainty_uses_only_current_context() -> N
     servers[1].state.queued_requests = 0
     servers[2].state.queued_requests = 0
 
-    total_small_observations = sum(
-        policy.observation_counts[(server_id, WorkloadClass.SMALL)]
-        for server_id in range(3)
-    )
-    optimistic_before = policy._optimistic_service_time(
-        1, WorkloadClass.SMALL, total_small_observations
-    )
     _warm_contextual_policy(
         policy,
         servers,
@@ -1078,11 +1178,7 @@ def test_contextual_queue_aware_ucb_uncertainty_uses_only_current_context() -> N
         (4.0, 4.0, 4.0),
         request_id_start=20,
     )
-    optimistic_after = policy._optimistic_service_time(
-        1, WorkloadClass.SMALL, total_small_observations
-    )
 
-    assert optimistic_before == optimistic_after
     assert policy.select_server(
         _contextual_request(30, WorkloadClass.SMALL),
         servers,
@@ -1153,6 +1249,34 @@ def test_contextual_queue_aware_ucb_breaks_exact_score_ties_by_server_sequence()
     ) == 0
 
 
+def test_contextual_queue_aware_ucb_preserves_near_ties_against_reference() -> None:
+    """A numerically close lower score must still beat an earlier server."""
+    policy = ContextualQueueAwareUCBPolicy(alpha=0.0)
+    reference = ExhaustiveReferenceContextualPolicy(alpha=0.0)
+    servers = make_servers(3)
+    request = _contextual_request(100, WorkloadClass.MEDIUM)
+    workload_index = policy._workload_index(request.workload_class)
+    policy._initialize_contextual_storage(servers)
+
+    for index, server in enumerate(servers):
+        server_id = server.config.server_id
+        pair = (server_id, request.workload_class)
+        mean_service_time = (1.0, 1.0 - 1e-12, 2.0)[index]
+        policy._selection_counts[workload_index][index] = 1
+        policy._observation_counts[workload_index][index] = 1
+        policy._estimated_mean_service_times[workload_index][index] = (
+            mean_service_time
+        )
+        reference.selection_counts[pair] = 1
+        reference.observation_counts[pair] = 1
+        reference.estimated_mean_service_times[pair] = mean_service_time
+
+    expected_index = reference.reference_select_server(request, servers)
+
+    assert expected_index == 1
+    assert policy.select_server(request, servers, ForbiddenRng()) == expected_index  # type: ignore[arg-type]
+
+
 @pytest.mark.parametrize(
     ("workload_class", "alpha", "counts", "means", "loads"),
     (
@@ -1172,15 +1296,15 @@ def test_contextual_queue_aware_ucb_matches_tuple_key_reference_normal_path(
     policy = ContextualQueueAwareUCBPolicy(alpha=alpha)
     servers = make_servers(3)
     request = _contextual_request(100, workload_class)
-    reference = TupleKeyReferenceContextualPolicy(alpha)
+    reference = ExhaustiveReferenceContextualPolicy(alpha)
     policy._initialize_contextual_storage(servers)
     workload_index = policy._workload_index(workload_class)
 
     for index, server in enumerate(servers):
         pair = (server.config.server_id, workload_class)
-        policy._selection_counts[index][workload_index] = 1
-        policy._observation_counts[index][workload_index] = counts[index]
-        policy._estimated_mean_service_times[index][workload_index] = means[index]
+        policy._selection_counts[workload_index][index] = 1
+        policy._observation_counts[workload_index][index] = counts[index]
+        policy._estimated_mean_service_times[workload_index][index] = means[index]
         reference.selection_counts[pair] = 1
         reference.observation_counts[pair] = counts[index]
         reference.estimated_mean_service_times[pair] = means[index]
@@ -1197,13 +1321,118 @@ def test_contextual_queue_aware_ucb_matches_tuple_key_reference_normal_path(
     assert policy.pending_request_contexts == {100: workload_class}
 
 
+@pytest.mark.parametrize("server_count", (3, 10, 30, 100))
+@pytest.mark.parametrize("alpha", (0.0, 0.6, 1.0, 100.0))
+def test_contextual_queue_aware_ucb_matches_exhaustive_reference_generated_states(
+    server_count: int, alpha: float
+) -> None:
+    """Exercise normal-path equivalence across arbitrary deterministic states."""
+    state_rng = random.Random(10_000 * server_count + int(alpha * 10))
+
+    for case in range(16):
+        server_ids = tuple(state_rng.sample(range(10_000, 100_000), server_count))
+        servers = [
+            SimpleNamespace(
+                config=SimpleNamespace(server_id=server_id),
+                state=SimpleNamespace(
+                    total_requests_in_system=state_rng.randrange(0, 40)
+                ),
+            )
+            for server_id in server_ids
+        ]
+        workload_class = tuple(WorkloadClass)[case % len(WorkloadClass)]
+        request = _contextual_request(100_000 + case, workload_class)
+        policy = ContextualQueueAwareUCBPolicy(
+            alpha=alpha, collect_candidate_evaluations=True
+        )
+        reference = ExhaustiveReferenceContextualPolicy(alpha)
+        policy._initialize_contextual_storage(servers)
+
+        for server_index, server_id in enumerate(server_ids):
+            for workload_index, candidate_workload_class in enumerate(WorkloadClass):
+                pair = (server_id, candidate_workload_class)
+                selection_count = state_rng.randrange(1, 10)
+                observation_count = state_rng.randrange(1, 80)
+                # Deliberately use a broad range to include weak servers and
+                # near ties, while alpha=100 exercises the 1e-9 floor.
+                mean_service_time = 0.25 + state_rng.randrange(0, 400) / 100
+                policy._selection_counts[workload_index][server_index] = (
+                    selection_count
+                )
+                policy._observation_counts[workload_index][server_index] = (
+                    observation_count
+                )
+                policy._estimated_mean_service_times[workload_index][server_index] = (
+                    mean_service_time
+                )
+                reference.selection_counts[pair] = selection_count
+                reference.observation_counts[pair] = observation_count
+                reference.estimated_mean_service_times[pair] = mean_service_time
+
+        expected_index = reference.reference_select_server(request, servers)
+        selected_index = policy.select_server(request, servers, ForbiddenRng())
+
+        assert selected_index == expected_index  # type: ignore[arg-type]
+        assert policy.selection_counts == reference.selection_counts
+        assert policy.observation_counts == reference.observation_counts
+        assert policy.estimated_mean_service_times == reference.estimated_mean_service_times
+        assert policy.pending_request_contexts == reference.pending_request_contexts
+        assert policy.candidate_evaluation_diagnostics is not None
+        assert policy.candidate_evaluation_diagnostics.normal_path_selections == 1
+        assert policy.candidate_evaluation_diagnostics.total_candidate_evaluations == (
+            server_count
+        )
+        assert policy.candidate_evaluation_diagnostics.mean_candidate_evaluations == (
+            float(server_count)
+        )
+        assert policy.candidate_evaluation_diagnostics.p95_candidate_evaluations == (
+            server_count
+        )
+        assert policy.candidate_evaluation_diagnostics.max_candidate_evaluations == (
+            server_count
+        )
+
+
+def test_contextual_queue_aware_ucb_candidate_diagnostics_exclude_cold_start() -> None:
+    policy = ContextualQueueAwareUCBPolicy(
+        alpha=0.0, collect_candidate_evaluations=True
+    )
+    servers = make_servers(3)
+    _warm_contextual_policy(
+        policy,
+        servers,
+        WorkloadClass.SMALL,
+        (1.0, 1.0, 1.0),
+        request_id_start=0,
+    )
+
+    assert policy.candidate_evaluation_diagnostics is not None
+    assert policy.candidate_evaluation_diagnostics.normal_path_selections == 0
+    assert policy.select_server(
+        _contextual_request(3, WorkloadClass.SMALL),
+        servers,
+        ForbiddenRng(),  # type: ignore[arg-type]
+    ) == 0
+    assert policy.candidate_evaluation_diagnostics is not None
+    assert policy.candidate_evaluation_diagnostics.normal_path_selections == 1
+    assert policy.candidate_evaluation_diagnostics.total_candidate_evaluations == 3
+    assert policy.candidate_evaluation_diagnostics.mean_candidate_evaluations == 3.0
+    assert policy.candidate_evaluation_diagnostics.p95_candidate_evaluations == 3
+    assert policy.candidate_evaluation_diagnostics.max_candidate_evaluations == 3
+
+    policy.reset()
+
+    assert policy.candidate_evaluation_diagnostics is not None
+    assert policy.candidate_evaluation_diagnostics.normal_path_selections == 0
+
+
 @pytest.mark.parametrize("alpha", (0.0, 0.6, 1.0))
 @pytest.mark.parametrize("server_ids", ((0, 1, 2), (20, 10, 30)))
 def test_contextual_queue_aware_ucb_matches_tuple_key_reference_over_trajectories(
     alpha: float, server_ids: tuple[int, int, int]
 ) -> None:
     policy = ContextualQueueAwareUCBPolicy(alpha=alpha)
-    reference = TupleKeyReferenceContextualPolicy(alpha)
+    reference = ExhaustiveReferenceContextualPolicy(alpha)
     servers = [
         SimpleNamespace(
             config=SimpleNamespace(server_id=server_id),

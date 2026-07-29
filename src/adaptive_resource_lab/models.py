@@ -1,4 +1,4 @@
-"""Domain models shared by future simulator components."""
+"""Validated domain models shared across the simulator."""
 
 from __future__ import annotations
 
@@ -33,14 +33,14 @@ class Request:
     def __post_init__(self) -> None:
         if self.request_id < 0:
             raise ValueError("request_id must be nonnegative")
-        if self.arrival_time < 0:
-            raise ValueError("arrival_time must be nonnegative")
-        if self.size <= 0:
-            raise ValueError("size must be greater than zero")
+        if not isfinite(self.arrival_time) or self.arrival_time < 0:
+            raise ValueError("arrival_time must be finite and nonnegative")
+        if not isfinite(self.size) or self.size <= 0:
+            raise ValueError("size must be finite and greater than zero")
         if self.priority < 0:
             raise ValueError("priority must be nonnegative")
-        if self.sla is not None and self.sla <= 0:
-            raise ValueError("sla must be greater than zero when provided")
+        if self.sla is not None and (not isfinite(self.sla) or self.sla <= 0):
+            raise ValueError("sla must be finite and greater than zero when provided")
         if not isinstance(self.workload_class, WorkloadClass):
             raise TypeError("workload_class must be a WorkloadClass")
 
@@ -89,12 +89,19 @@ class ServerConfig:
     def __post_init__(self) -> None:
         if self.server_id < 0:
             raise ValueError("server_id must be nonnegative")
-        if self.mean_service_time <= 0:
-            raise ValueError("mean_service_time must be greater than zero")
-        if self.cost_per_request < 0:
-            raise ValueError("cost_per_request must be nonnegative")
-        if not 0 <= self.failure_probability <= 1:
-            raise ValueError("failure_probability must be between zero and one inclusive")
+        if not isfinite(self.mean_service_time) or self.mean_service_time <= 0:
+            raise ValueError(
+                "mean_service_time must be finite and greater than zero"
+            )
+        if not isfinite(self.cost_per_request) or self.cost_per_request < 0:
+            raise ValueError("cost_per_request must be finite and nonnegative")
+        if (
+            not isfinite(self.failure_probability)
+            or not 0 <= self.failure_probability <= 1
+        ):
+            raise ValueError(
+                "failure_probability must be finite and between zero and one inclusive"
+            )
         if self.capacity < 1:
             raise ValueError("capacity must be at least one")
         if (
@@ -136,8 +143,8 @@ class ServiceTimeChange:
 class ServerState:
     """Tracks policy-visible request counters for one server.
 
-    Active and queued counts describe unfinished work at the latest refresh;
-    they do not reveal service-time parameters or future sampled durations.
+    Active and queued counts describe unfinished work at the latest completion
+    advance; they do not reveal service-time parameters or future samples.
     """
 
     queued_requests: int = 0
@@ -183,16 +190,16 @@ class RequestOutcome:
             raise ValueError("request_id must be nonnegative")
         if self.server_id < 0:
             raise ValueError("server_id must be nonnegative")
-        if self.start_time < 0:
-            raise ValueError("start_time must be nonnegative")
-        if self.completion_time < 0:
-            raise ValueError("completion_time must be nonnegative")
-        if self.queue_delay < 0:
-            raise ValueError("queue_delay must be nonnegative")
-        if self.service_time < 0:
-            raise ValueError("service_time must be nonnegative")
-        if self.cost < 0:
-            raise ValueError("cost must be nonnegative")
+        if not isfinite(self.start_time) or self.start_time < 0:
+            raise ValueError("start_time must be finite and nonnegative")
+        if not isfinite(self.completion_time) or self.completion_time < 0:
+            raise ValueError("completion_time must be finite and nonnegative")
+        if not isfinite(self.queue_delay) or self.queue_delay < 0:
+            raise ValueError("queue_delay must be finite and nonnegative")
+        if not isfinite(self.service_time) or self.service_time < 0:
+            raise ValueError("service_time must be finite and nonnegative")
+        if not isfinite(self.cost) or self.cost < 0:
+            raise ValueError("cost must be finite and nonnegative")
         if self.completion_time < self.start_time:
             raise ValueError("completion_time must not be earlier than start_time")
         if not isclose(

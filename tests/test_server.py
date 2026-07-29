@@ -255,9 +255,31 @@ def test_refresh_state_tracks_completion_boundaries_and_promotes_queued_work() -
     assert server.next_available_time == next_available_time
 
 
-def test_refresh_state_rejects_negative_times() -> None:
+@pytest.mark.parametrize("current_time", (-0.1, float("nan"), float("inf")))
+def test_refresh_state_rejects_invalid_times(current_time: float) -> None:
     with pytest.raises(ValueError, match="current_time"):
-        make_server().refresh_state(-0.1)
+        make_server().refresh_state(current_time)
+
+
+def test_complete_one_updates_only_visible_load() -> None:
+    server = make_server()
+    rng = FixedServiceRng([2.0, 3.0])
+    first = server.process(Request(request_id=1, arrival_time=0.0), rng)  # type: ignore[arg-type]
+    second = server.process(Request(request_id=2, arrival_time=0.0), rng)  # type: ignore[arg-type]
+    next_available_time = server.next_available_time
+
+    server.complete_one()
+
+    assert (server.state.active_requests, server.state.queued_requests) == (1, 0)
+    assert (server.state.completed_requests, server.state.failed_requests) == (2, 0)
+    assert server.next_available_time == second.completion_time == next_available_time
+
+    server.complete_one()
+
+    assert server.state.total_requests_in_system == 0
+    assert first.completion_time < second.completion_time
+    with pytest.raises(RuntimeError, match="no pending completion"):
+        server.complete_one()
 
 
 def test_queue_tracking_preserves_existing_outcome_calculations() -> None:

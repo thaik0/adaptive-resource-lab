@@ -1,4 +1,4 @@
-"""Orchestration for the first resource-allocation simulator."""
+"""Deterministic event-driven resource-allocation simulation."""
 
 from __future__ import annotations
 
@@ -49,12 +49,12 @@ class Simulator:
         """Route and process requests, optionally streaming outcomes to metrics.
 
         For each arrival, the simulator first delivers completion feedback due
-        by that time, applies due hidden environment changes, and refreshes
-        policy-visible queue state. It then asks the policy for an assignment.
-        That all-server refresh satisfies the selected server's pre-assignment
-        refresh contract. ``Server.process`` still refreshes after adding the
-        request to preserve its direct-call behavior and immediate visible
-        state. Feedback for that new assignment is withheld until completion.
+        by that time, applies due hidden environment changes, and advances due
+        completion events into policy-visible queue state. It then asks the
+        policy for an assignment. Completion events replace the former
+        all-server refresh while preserving the selected server's
+        pre-assignment state contract. Feedback for a new assignment remains
+        withheld until completion.
 
         Outcomes are still returned in stable arrival-time order. A supplied
         collector is never reset; callers own its lifecycle and may accumulate
@@ -67,6 +67,8 @@ class Simulator:
         outcomes: list[RequestOutcome] = []
         pending_feedback: list[tuple[float, int, RequestOutcome]] = []
         feedback_sequence = 0
+        pending_completions: list[tuple[float, int, int]] = []
+        completion_sequence = 0
         for request in sorted(requests, key=lambda item: item.arrival_time):
             while (
                 pending_feedback
@@ -76,8 +78,9 @@ class Simulator:
                 self._observe(completed_outcome)
 
             self._apply_pending_service_time_changes(request.arrival_time)
-            for server in self.servers:
-                server.refresh_state(request.arrival_time)
+            self._advance_completion_events(
+                pending_completions, request.arrival_time
+            )
             server_index = self.policy.select_server(request, self.servers, self._rng)
             if (
                 not isinstance(server_index, int)
@@ -99,12 +102,36 @@ class Simulator:
                 (outcome.completion_time, feedback_sequence, outcome),
             )
             feedback_sequence += 1
+            heappush(
+                pending_completions,
+                (outcome.completion_time, completion_sequence, server_index),
+            )
+            completion_sequence += 1
 
         while pending_feedback:
             _, _, completed_outcome = heappop(pending_feedback)
             self._observe(completed_outcome)
 
         return outcomes
+
+    def _advance_completion_events(
+        self,
+        pending_completions: list[tuple[float, int, int]],
+        current_time: float,
+    ) -> None:
+        """Make every completion through ``current_time`` visible to policies.
+
+        Entries are ``(completion_time, sequence, server_index)``. The
+        monotonic sequence makes equal-time completion processing deterministic
+        without comparing server objects or outcomes. Delayed policy feedback
+        deliberately remains in its separate heap.
+        """
+        while (
+            pending_completions
+            and pending_completions[0][0] <= current_time
+        ):
+            _, _, server_index = heappop(pending_completions)
+            self.servers[server_index].complete_one()
 
     def _reset_for_run(self) -> None:
         """Reset all simulator-managed state before a run."""

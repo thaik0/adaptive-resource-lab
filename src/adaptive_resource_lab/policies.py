@@ -3,13 +3,77 @@
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import dataclass
 from math import isfinite, log, sqrt
 import random
 from collections.abc import Sequence
 from typing import Protocol
 
 from .models import Request, RequestOutcome, WorkloadClass
+from .native import NATIVE_AVAILABLE, _native_select_server_index_prepared
 from .server import Server
+
+
+@dataclass(frozen=True)
+class CandidateEvaluationDiagnostics:
+    """Summary of normal-path contextual candidate scoring.
+
+    The contextual policy records this only when explicitly requested.  A
+    normal-path selection scores every server after contextual cold start and
+    pending-feedback fallback have finished; those preliminary scans are not
+    candidate-score evaluations.
+    """
+
+    normal_path_selections: int
+    total_candidate_evaluations: int
+    mean_candidate_evaluations: float
+    p95_candidate_evaluations: int
+    max_candidate_evaluations: int
+
+
+class _CandidateEvaluationAccumulator:
+    """Keep opt-in candidate-score diagnostics without retaining every sample."""
+
+    def __init__(self) -> None:
+        self.normal_path_selections = 0
+        self.total_candidate_evaluations = 0
+        self.max_candidate_evaluations = 0
+        self._histogram: dict[int, int] = {}
+
+    def record(self, candidate_evaluations: int) -> None:
+        """Record one completed normal-path candidate scan."""
+        self.normal_path_selections += 1
+        self.total_candidate_evaluations += candidate_evaluations
+        self.max_candidate_evaluations = max(
+            self.max_candidate_evaluations, candidate_evaluations
+        )
+        self._histogram[candidate_evaluations] = (
+            self._histogram.get(candidate_evaluations, 0) + 1
+        )
+
+    def snapshot(self) -> CandidateEvaluationDiagnostics:
+        """Return a compact immutable summary using nearest-rank p95."""
+        if self.normal_path_selections == 0:
+            return CandidateEvaluationDiagnostics(0, 0, 0.0, 0, 0)
+
+        p95_rank = (95 * self.normal_path_selections + 99) // 100
+        cumulative_count = 0
+        p95_candidate_evaluations = 0
+        for candidate_evaluations in sorted(self._histogram):
+            cumulative_count += self._histogram[candidate_evaluations]
+            if cumulative_count >= p95_rank:
+                p95_candidate_evaluations = candidate_evaluations
+                break
+
+        return CandidateEvaluationDiagnostics(
+            normal_path_selections=self.normal_path_selections,
+            total_candidate_evaluations=self.total_candidate_evaluations,
+            mean_candidate_evaluations=(
+                self.total_candidate_evaluations / self.normal_path_selections
+            ),
+            p95_candidate_evaluations=p95_candidate_evaluations,
+            max_candidate_evaluations=self.max_candidate_evaluations,
+        )
 
 
 class RoutingPolicy(Protocol):
@@ -426,11 +490,28 @@ class ContextualQueueAwareUCBPolicy:
         WorkloadClass.LARGE,
     )
 
-    def __init__(self, alpha: float = 1.0) -> None:
+    def __init__(
+        self,
+        alpha: float = 1.0,
+        *,
+        collect_candidate_evaluations: bool = False,
+        backend: str = "python",
+    ) -> None:
         if not isfinite(alpha) or alpha < 0.0:
             raise ValueError("alpha must be finite and greater than or equal to 0.0")
+        if not isinstance(collect_candidate_evaluations, bool):
+            raise TypeError("collect_candidate_evaluations must be a boolean")
+        if backend not in {"python", "native"}:
+            raise ValueError("backend must be either 'python' or 'native'")
+        if backend == "native" and not NATIVE_AVAILABLE:
+            raise RuntimeError(
+                "native Contextual Queue-Aware UCB support is unavailable; "
+                "install the project with a working C++ compiler and pybind11"
+            )
 
         self.alpha = alpha
+        self.backend = backend
+        self._collect_candidate_evaluations = collect_candidate_evaluations
         self.reset()
 
     @property
@@ -448,11 +529,11 @@ class ContextualQueueAwareUCBPolicy:
         """Return copied running service-time means by server and class."""
         return {
             (server_id, workload_class): self._estimated_mean_service_times[
-                server_index
-            ][workload_index]
-            for server_index, server_id in enumerate(self._server_ids)
+                workload_index
+            ][server_index]
             for workload_index, workload_class in enumerate(self._WORKLOAD_CLASSES)
-            if self._observation_counts[server_index][workload_index] > 0
+            for server_index, server_id in enumerate(self._server_ids)
+            if self._observation_counts[workload_index][server_index] > 0
         }
 
     @property
@@ -463,17 +544,39 @@ class ContextualQueueAwareUCBPolicy:
             for request_id, workload_index in self._pending_request_context.items()
         }
 
+    @property
+    def candidate_evaluation_diagnostics(self) -> CandidateEvaluationDiagnostics | None:
+        """Return opt-in normal-path candidate-score diagnostics, if enabled.
+
+        This is deliberately separate from simulation metrics and experiment
+        artifacts.  It exists to measure selector work without changing a
+        canonical scientific-result schema.
+        """
+        if self._candidate_evaluation_accumulator is None:
+            return None
+        return self._candidate_evaluation_accumulator.snapshot()
+
     def reset(self) -> None:
         """Clear contextual assignments and estimates while retaining ``alpha``."""
-        # These matrices are indexed as [server sequence index][workload class
-        # index]. The simulator provides one stable, unique server sequence per
-        # run; server IDs remain available for diagnostics and delayed feedback.
+        # These matrices are indexed as [workload class index][server sequence
+        # index]. Context-major rows let a native normal-path call borrow its
+        # current class's stable Python lists directly. The simulator provides
+        # one stable, unique server sequence per run; server IDs remain
+        # available for diagnostics and delayed feedback.
         self._server_ids: tuple[int, ...] = ()
         self._server_indexes_by_id: dict[int, int] = {}
         self._selection_counts: list[list[int]] = []
         self._observation_counts: list[list[int]] = []
         self._estimated_mean_service_times: list[list[float]] = []
+        # This is a cache of externally visible state, not policy state. It is
+        # overwritten from every server immediately before each native call.
+        self._native_outstanding_counts: list[int] = []
         self._pending_request_context: dict[int, int] = {}
+        self._candidate_evaluation_accumulator = (
+            _CandidateEvaluationAccumulator()
+            if self._collect_candidate_evaluations
+            else None
+        )
 
     def select_server(
         self,
@@ -494,18 +597,18 @@ class ContextualQueueAwareUCBPolicy:
         if not self._server_ids:
             self._initialize_contextual_storage(servers)
         workload_index = self._workload_index(request.workload_class)
-        selection_counts = self._selection_counts
+        selection_counts = self._selection_counts[workload_index]
         for index in range(len(servers)):
-            if selection_counts[index][workload_index] == 0:
+            if selection_counts[index] == 0:
                 return self._record_selection(index, request, workload_index)
 
-        observation_counts = self._observation_counts
+        observation_counts = self._observation_counts[workload_index]
         selected_index = -1
         fewest_assignments = 0
         for index in range(len(servers)):
-            if observation_counts[index][workload_index] != 0:
+            if observation_counts[index] != 0:
                 continue
-            assignment_count = selection_counts[index][workload_index]
+            assignment_count = selection_counts[index]
             if (
                 selected_index == -1
                 or assignment_count < fewest_assignments
@@ -515,32 +618,49 @@ class ContextualQueueAwareUCBPolicy:
         if selected_index != -1:
             return self._record_selection(selected_index, request, workload_index)
 
-        total_context_observations = 0
-        for index in range(len(servers)):
-            total_context_observations += observation_counts[index][workload_index]
-
-        alpha = self.alpha
-        log_total_context_observations = log(total_context_observations)
-        estimated_mean_service_times = self._estimated_mean_service_times
-        minimum_service_time = self._MINIMUM_SERVICE_TIME
-        selected_index = 0
-        best_predicted_latency = float("inf")
-        for index, server in enumerate(servers):
-            observation_count = observation_counts[index][workload_index]
-            mean_service_time = estimated_mean_service_times[index][workload_index]
-            bonus = alpha * sqrt(
-                2.0 * log_total_context_observations / observation_count
+        diagnostics = self._candidate_evaluation_accumulator
+        if diagnostics is not None:
+            diagnostics.record(len(servers))
+        if self.backend == "native":
+            (
+                estimated_mean_service_times,
+                observation_counts,
+                outstanding_counts,
+                total_context_observations,
+            ) = self._prepare_native_inputs(servers, workload_index)
+            selected_index = _native_select_server_index_prepared(
+                estimated_mean_service_times,
+                observation_counts,
+                outstanding_counts,
+                total_context_observations,
+                self.alpha,
             )
-            optimistic_service_time = max(
-                mean_service_time - bonus,
-                minimum_service_time,
-            )
-            predicted_latency = (
-                server.state.total_requests_in_system + 1
-            ) * optimistic_service_time
-            if predicted_latency < best_predicted_latency:
-                selected_index = index
-                best_predicted_latency = predicted_latency
+        else:
+            alpha = self.alpha
+            total_context_observations = sum(observation_counts)
+            log_total_context_observations = log(total_context_observations)
+            estimated_mean_service_times = self._estimated_mean_service_times[
+                workload_index
+            ]
+            minimum_service_time = self._MINIMUM_SERVICE_TIME
+            selected_index = 0
+            best_predicted_latency = float("inf")
+            for index, server in enumerate(servers):
+                observation_count = observation_counts[index]
+                mean_service_time = estimated_mean_service_times[index]
+                bonus = alpha * sqrt(
+                    2.0 * log_total_context_observations / observation_count
+                )
+                optimistic_service_time = max(
+                    mean_service_time - bonus,
+                    minimum_service_time,
+                )
+                predicted_latency = (
+                    server.state.total_requests_in_system + 1
+                ) * optimistic_service_time
+                if predicted_latency < best_predicted_latency:
+                    selected_index = index
+                    best_predicted_latency = predicted_latency
 
         return self._record_selection(selected_index, request, workload_index)
 
@@ -555,12 +675,14 @@ class ContextualQueueAwareUCBPolicy:
             ) from error
 
         server_index = self._server_indexes_by_id[outcome.server_id]
-        old_count = self._observation_counts[server_index][workload_index]
+        observation_counts = self._observation_counts[workload_index]
+        estimated_mean_service_times = self._estimated_mean_service_times[workload_index]
+        old_count = observation_counts[server_index]
         new_count = old_count + 1
-        old_mean = self._estimated_mean_service_times[server_index][workload_index]
+        old_mean = estimated_mean_service_times[server_index]
 
-        self._observation_counts[server_index][workload_index] = new_count
-        self._estimated_mean_service_times[server_index][workload_index] = old_mean + (
+        observation_counts[server_index] = new_count
+        estimated_mean_service_times[server_index] = old_mean + (
             outcome.service_time - old_mean
         ) / new_count
 
@@ -577,7 +699,7 @@ class ContextualQueueAwareUCBPolicy:
                 f"{request.request_id}"
             )
 
-        self._selection_counts[index][workload_index] += 1
+        self._selection_counts[workload_index][index] += 1
         self._pending_request_context[request.request_id] = workload_index
         return index
 
@@ -587,22 +709,45 @@ class ContextualQueueAwareUCBPolicy:
         self._server_indexes_by_id = {
             server_id: index for index, server_id in enumerate(self._server_ids)
         }
+        server_count = len(servers)
         workload_count = len(self._WORKLOAD_CLASSES)
-        self._selection_counts = [[0] * workload_count for _ in servers]
-        self._observation_counts = [[0] * workload_count for _ in servers]
+        self._selection_counts = [[0] * server_count for _ in range(workload_count)]
+        self._observation_counts = [[0] * server_count for _ in range(workload_count)]
         self._estimated_mean_service_times = [
-            [0.0] * workload_count for _ in servers
+            [0.0] * server_count for _ in range(workload_count)
         ]
+        self._native_outstanding_counts = [0] * server_count
+
+    def _prepare_native_inputs(
+        self, servers: Sequence[Server], workload_index: int
+    ) -> tuple[list[float], list[int], list[int], int]:
+        """Return current-class lists and freshly observed visible load.
+
+        The mean and count rows are authoritative Python policy state and are
+        borrowed by the binding. Outstanding load belongs to ``ServerState``;
+        the policy reuses one Python-owned buffer only as an immediate snapshot
+        of that state, so it cannot become an independent source of truth.
+        """
+        outstanding_counts = self._native_outstanding_counts
+        for index, server in enumerate(servers):
+            outstanding_counts[index] = server.state.total_requests_in_system
+        observation_counts = self._observation_counts[workload_index]
+        return (
+            self._estimated_mean_service_times[workload_index],
+            observation_counts,
+            outstanding_counts,
+            sum(observation_counts),
+        )
 
     def _diagnostic_counts(
         self, counts: list[list[int]]
     ) -> dict[tuple[int, WorkloadClass], int]:
         """Reconstruct copied tuple-key diagnostics outside the hot path."""
         return {
-            (server_id, workload_class): counts[server_index][workload_index]
-            for server_index, server_id in enumerate(self._server_ids)
+            (server_id, workload_class): counts[workload_index][server_index]
             for workload_index, workload_class in enumerate(self._WORKLOAD_CLASSES)
-            if counts[server_index][workload_index] > 0
+            for server_index, server_id in enumerate(self._server_ids)
+            if counts[workload_index][server_index] > 0
         }
 
     @staticmethod
@@ -615,37 +760,6 @@ class ContextualQueueAwareUCBPolicy:
         if workload_class is WorkloadClass.LARGE:
             return 2
         raise TypeError("workload_class must be a WorkloadClass")
-
-    def _predicted_latency(
-        self,
-        server_id: int,
-        workload_class: WorkloadClass,
-        outstanding_requests: int,
-        total_context_observations: int,
-    ) -> float:
-        """Estimate FIFO latency by treating queued work as the current class."""
-        return (outstanding_requests + 1) * self._optimistic_service_time(
-            server_id, workload_class, total_context_observations
-        )
-
-    def _optimistic_service_time(
-        self,
-        server_id: int,
-        workload_class: WorkloadClass,
-        total_context_observations: int,
-    ) -> float:
-        """Return a positive contextual lower-confidence service-time estimate."""
-        server_index = self._server_indexes_by_id[server_id]
-        workload_index = self._workload_index(workload_class)
-        observation_count = self._observation_counts[server_index][workload_index]
-        mean_service_time = self._estimated_mean_service_times[server_index][
-            workload_index
-        ]
-        bonus = self.alpha * sqrt(
-            2.0 * log(total_context_observations) / observation_count
-        )
-        return max(mean_service_time - bonus, self._MINIMUM_SERVICE_TIME)
-
 
 class SlidingWindowUCBPolicy:
     """Learn service speed with UCB scores over recent completion feedback.

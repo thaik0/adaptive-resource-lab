@@ -46,6 +46,21 @@ def test_profile_writes_raw_and_text_artifacts_and_preserves_trial_results(
     assert "simulator.py" in text_summary
 
 
+def test_profile_can_target_a_larger_deterministic_server_pool(tmp_path: Path) -> None:
+    result = run_profile(
+        request_count=12,
+        trial_count=1,
+        server_count=5,
+        output_directory=tmp_path / "profiles",
+        print_output=False,
+    )
+
+    assert result.server_count == 5
+    assert result.raw_profile_path.name == "heterogeneous_12_1_5_servers.prof"
+    assert result.text_summary_path.name == "heterogeneous_12_1_5_servers.txt"
+    assert "Servers: 5" in result.text_summary_path.read_text(encoding="utf-8")
+
+
 @pytest.mark.parametrize(
     ("request_count", "trial_count", "message"),
     [
@@ -61,6 +76,17 @@ def test_profile_rejects_invalid_workloads(
         run_profile(
             request_count=request_count,
             trial_count=trial_count,
+            output_directory=tmp_path,
+            print_output=False,
+        )
+
+
+def test_profile_rejects_nonpositive_server_counts(tmp_path: Path) -> None:
+    with pytest.raises(ProfileConfigurationError, match="server count"):
+        run_profile(
+            request_count=12,
+            trial_count=1,
+            server_count=0,
             output_directory=tmp_path,
             print_output=False,
         )

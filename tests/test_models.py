@@ -78,11 +78,17 @@ def test_workload_service_profile_rejects_invalid_means(
     [
         ({"request_id": -1, "arrival_time": 0.0}, "request_id"),
         ({"request_id": 1, "arrival_time": -0.1}, "arrival_time"),
+        ({"request_id": 1, "arrival_time": float("nan")}, "arrival_time"),
+        ({"request_id": 1, "arrival_time": float("inf")}, "arrival_time"),
         ({"request_id": 1, "arrival_time": 0.0, "size": 0.0}, "size"),
         ({"request_id": 1, "arrival_time": 0.0, "size": -1.0}, "size"),
+        ({"request_id": 1, "arrival_time": 0.0, "size": float("nan")}, "size"),
+        ({"request_id": 1, "arrival_time": 0.0, "size": float("inf")}, "size"),
         ({"request_id": 1, "arrival_time": 0.0, "priority": -1}, "priority"),
         ({"request_id": 1, "arrival_time": 0.0, "sla": 0.0}, "sla"),
         ({"request_id": 1, "arrival_time": 0.0, "sla": -1.0}, "sla"),
+        ({"request_id": 1, "arrival_time": 0.0, "sla": float("nan")}, "sla"),
+        ({"request_id": 1, "arrival_time": 0.0, "sla": float("inf")}, "sla"),
     ],
 )
 def test_request_validation(kwargs: dict[str, float | int], message: str) -> None:
@@ -146,8 +152,44 @@ def test_server_config_construction_defaults_boundaries_and_immutability() -> No
         (
             {
                 "server_id": 0,
+                "mean_service_time": float("nan"),
+                "cost_per_request": 0.0,
+                "failure_probability": 0.0,
+            },
+            "mean_service_time",
+        ),
+        (
+            {
+                "server_id": 0,
+                "mean_service_time": float("inf"),
+                "cost_per_request": 0.0,
+                "failure_probability": 0.0,
+            },
+            "mean_service_time",
+        ),
+        (
+            {
+                "server_id": 0,
                 "mean_service_time": 1.0,
                 "cost_per_request": -0.01,
+                "failure_probability": 0.0,
+            },
+            "cost_per_request",
+        ),
+        (
+            {
+                "server_id": 0,
+                "mean_service_time": 1.0,
+                "cost_per_request": float("nan"),
+                "failure_probability": 0.0,
+            },
+            "cost_per_request",
+        ),
+        (
+            {
+                "server_id": 0,
+                "mean_service_time": 1.0,
+                "cost_per_request": float("inf"),
                 "failure_probability": 0.0,
             },
             "cost_per_request",
@@ -167,6 +209,24 @@ def test_server_config_construction_defaults_boundaries_and_immutability() -> No
                 "mean_service_time": 1.0,
                 "cost_per_request": 0.0,
                 "failure_probability": 1.01,
+            },
+            "failure_probability",
+        ),
+        (
+            {
+                "server_id": 0,
+                "mean_service_time": 1.0,
+                "cost_per_request": 0.0,
+                "failure_probability": float("nan"),
+            },
+            "failure_probability",
+        ),
+        (
+            {
+                "server_id": 0,
+                "mean_service_time": 1.0,
+                "cost_per_request": 0.0,
+                "failure_probability": float("inf"),
             },
             "failure_probability",
         ),
@@ -396,4 +456,28 @@ def test_request_outcome_validation(
     kwargs: dict[str, float | int | bool], message: str
 ) -> None:
     with pytest.raises(ValueError, match=message):
+        RequestOutcome(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    ("start_time", "completion_time", "queue_delay", "service_time", "cost"),
+)
+@pytest.mark.parametrize("value", (float("nan"), float("inf")))
+def test_request_outcome_rejects_nonfinite_numeric_values(
+    field_name: str, value: float
+) -> None:
+    kwargs: dict[str, float | int | bool] = {
+        "request_id": 0,
+        "server_id": 0,
+        "start_time": 0.0,
+        "completion_time": 1.0,
+        "queue_delay": 0.0,
+        "service_time": 1.0,
+        "cost": 0.0,
+        "succeeded": True,
+    }
+    kwargs[field_name] = value
+
+    with pytest.raises(ValueError, match=field_name):
         RequestOutcome(**kwargs)

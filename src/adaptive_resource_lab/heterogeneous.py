@@ -29,7 +29,7 @@ from .models import (
     WorkloadClass,
     WorkloadServiceProfile,
 )
-from .policies import RoutingPolicy
+from .policies import ContextualQueueAwareUCBPolicy, RoutingPolicy
 from .policy_registry import HETEROGENEOUS_POLICY_IDENTIFIERS, policy_definition
 from .simulator import Simulator
 
@@ -52,10 +52,17 @@ HETEROGENEOUS_POLICY_NAMES = tuple(
 )
 
 
-def build_heterogeneous_policy(policy_name: str) -> RoutingPolicy:
-    """Build one existing policy or the contextual policy for this scenario."""
+def build_heterogeneous_policy(
+    policy_name: str, *, contextual_backend: str = "python"
+) -> RoutingPolicy:
+    """Build one existing policy or the contextual policy for this scenario.
+
+    Canonical callers leave ``contextual_backend`` at ``"python"``. The
+    internal override exists solely for controlled parity and performance
+    measurement of the optional native scoring kernel.
+    """
     if policy_name == CONTEXTUAL_QUEUE_AWARE_UCB_NAME:
-        return policy_definition("contextual_queue_aware_ucb").factory()
+        return ContextualQueueAwareUCBPolicy(alpha=1.0, backend=contextual_backend)
     return build_policy(policy_name)
 
 
@@ -186,6 +193,22 @@ class ExperimentResult:
 
 
 @dataclass(frozen=True)
+class StressTrialResult:
+    """Minimal deterministic result returned by one stress-only trial.
+
+    Stress measurements intentionally avoid the canonical experiment's metric
+    aggregation and CSV schema.  The ordered IDs and routing counts are enough
+    for the benchmark to validate the larger pool without turning timing data
+    into a new scientific experiment output.
+    """
+
+    seed: int
+    request_count: int
+    server_ids: tuple[int, ...]
+    server_request_counts: tuple[int, ...]
+
+
+@dataclass(frozen=True)
 class _WorkloadMetrics:
     """Internal metrics derived from outcomes for one known workload class."""
 
@@ -241,6 +264,34 @@ def build_server_configs() -> list[ServerConfig]:
     ]
 
 
+def build_stress_server_configs(server_count: int) -> list[ServerConfig]:
+    """Build a deterministic larger pool by cycling canonical specialists.
+
+    This builder is deliberately separate from :func:`build_server_configs`:
+    canonical heterogeneous runs retain their explicit three-server definition
+    and associated deterministic outputs.  Larger pools repeat the existing
+    SMALL, MEDIUM, and LARGE specialization patterns in server-ID order.
+    """
+    if isinstance(server_count, bool) or not isinstance(server_count, int):
+        raise TypeError("server_count must be an integer")
+    if server_count < 1:
+        raise ValueError("server_count must be positive")
+
+    specialist_templates = build_server_configs()
+    return [
+        ServerConfig(
+            server_id=server_id,
+            mean_service_time=template.mean_service_time,
+            cost_per_request=template.cost_per_request,
+            failure_probability=template.failure_probability,
+            capacity=template.capacity,
+            workload_service_profile=template.workload_service_profile,
+        )
+        for server_id in range(server_count)
+        for template in (specialist_templates[server_id % len(specialist_templates)],)
+    ]
+
+
 def build_requests(
     request_count: int = DEFAULT_REQUEST_COUNT,
     *,
@@ -285,6 +336,7 @@ def run_trial(
     requests: Sequence[Request] | None = None,
     request_count: int = DEFAULT_REQUEST_COUNT,
     workload_seed: int = DEFAULT_WORKLOAD_SEED,
+    contextual_backend: str = "python",
 ) -> TrialResult:
     """Run one independently seeded policy trial against a fixed workload.
 
@@ -303,7 +355,11 @@ def run_trial(
 
     collector = MetricsCollector()
     outcomes = Simulator(
-        build_server_configs(), policy=build_heterogeneous_policy(policy_name), seed=seed
+        build_server_configs(),
+        policy=build_heterogeneous_policy(
+            policy_name, contextual_backend=contextual_backend
+        ),
+        seed=seed,
     ).run(workload, metrics_collector=collector)
     overall = collector.summary()
     class_metrics = _summarize_workload_classes(outcomes, requests_by_id)
@@ -364,11 +420,56 @@ def run_trial(
     )
 
 
+def run_stress_trial(
+    policy_name: str,
+    seed: int,
+    *,
+    request_count: int,
+    server_count: int,
+    workload_seed: int = DEFAULT_WORKLOAD_SEED,
+    contextual_backend: str = "python",
+) -> StressTrialResult:
+    """Run one larger-pool simulation and retain only routing validation data.
+
+    The workload is exactly the canonical scalable heterogeneous workload;
+    server count is the sole environmental variable.  This is intentionally
+    not a canonical experiment path and does not write experiment artifacts.
+    """
+    server_configs = build_stress_server_configs(server_count)
+    workload = build_requests(request_count, workload_seed=workload_seed)
+    outcomes = Simulator(
+        server_configs,
+        policy=build_heterogeneous_policy(
+            policy_name, contextual_backend=contextual_backend
+        ),
+        seed=seed,
+    ).run(workload)
+    server_ids = tuple(config.server_id for config in server_configs)
+    routing_counts_by_id = {server_id: 0 for server_id in server_ids}
+    for outcome in outcomes:
+        try:
+            routing_counts_by_id[outcome.server_id] += 1
+        except KeyError as error:
+            raise RuntimeError(
+                f"stress trial routed to unknown server ID {outcome.server_id}"
+            ) from error
+
+    return StressTrialResult(
+        seed=seed,
+        request_count=request_count,
+        server_ids=server_ids,
+        server_request_counts=tuple(
+            routing_counts_by_id[server_id] for server_id in server_ids
+        ),
+    )
+
+
 def run_trials(
     *,
     policy_names: Sequence[str] = HETEROGENEOUS_POLICY_NAMES,
     seeds: Sequence[int] = DEFAULT_TRIAL_SEEDS,
     requests: Sequence[Request] | None = None,
+    contextual_backend: str = "python",
 ) -> list[TrialResult]:
     """Run each canonical policy against identical arrivals and trial seeds."""
     workload = build_requests() if requests is None else list(requests)
@@ -376,7 +477,13 @@ def run_trials(
     for policy_name in policy_names:
         for trial, seed in enumerate(seeds):
             results.append(
-                run_trial(policy_name, seed, trial=trial, requests=workload)
+                run_trial(
+                    policy_name,
+                    seed,
+                    trial=trial,
+                    requests=workload,
+                    contextual_backend=contextual_backend,
+                )
             )
     return results
 

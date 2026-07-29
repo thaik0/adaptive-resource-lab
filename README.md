@@ -1,268 +1,300 @@
 # Adaptive Resource Lab
-Please be aware that this readme is outdated because I started a second phase
-of this project. I will update it soon.
 
-Adaptive Resource Lab is a deterministic Python simulator for studying how
-routing policies choose among compute resources with unknown or changing
-performance. It routes requests to capacity-one servers and compares simple
-load-balancing rules with policies that learn from completed requests.
+This project is a deterministic simulator for one scheduling
+question: where should a request go when resource performance is unknown,
+congestion matters, and feedback arrives late?
 
-## Why I built it
+The project compares fixed routing rules with online learning policies across
+stationary, changing, and heterogeneous workloads. Python owns the complete
+scientific model. An optional C++17/pybind11 extension accelerates only the
+exact candidate-scoring loop used by Contextual Queue-Aware UCB.
 
-The question behind the project is simple: how should a scheduler choose
-between resources when it does not know exactly how they will perform and
-conditions can change? A server that looks fastest on its own can still be a
-bad choice if sending more work there creates a long queue.
+## Why?
 
-## How it works
+A technical example is GPU inference routing. A cluster may contain different
+GPU generations, memory capacities, and resident models. One GPU might be best
+for a short single request, while another is better for a large batch or a
+memory-heavy model. The router can see current queues, but it learns the real
+service time only after work completes. Sending every request to the
+fastest-looking GPU can therefore overload it while a better-matched resource
+sits underused.
+
+The same problem appears outside computing. Consider airport security
+checkpoints serving solo travelers, families coordinating several people and
+bags, and travelers using wheelchairs or requesting disability-related
+assistance. Lanes can differ in staffing, equipment, accessibility, and current
+congestion, so there is no single best lane for every traveler. Accessibility
+needs should always be honored; within those constraints, good routing matches
+different needs to suitable lanes while accounting for the queues already
+forming.
+
+Both examples motivate the same question studied here: can a router learn
+which resources work best for different request types without ignoring live
+congestion?
+
+## Architecture
 
 ```text
-Requests
-   |
-   v
-Simulator --> Routing policy --> Servers and FIFO queues
-   |                                      |
-   +----------> Outcomes -----------------+
-                    |
-                    v
-             Metrics and experiments
+JSON config / arl CLI
+          |
+          v
+        Runner --------------------> Trial worker processes
+          |                              |
+          |                    fresh policy + simulator per trial
+          |                              |
+          |                              v
+          |                    +--------------------+
+          |                    |     Simulator      |
+          |                    | arrivals + delayed |
+          |                    | feedback ordering  |
+          |                    +----+-----------+---+
+          |                         |           |
+          |               completion-event heap |
+          |                         |           v
+          |                         |        Routing policy
+          |                         |           |
+          |                         v           | (optional)
+          |                      Servers        v
+          |                    mutable FIFO   stateless C++17
+          |                       state       scoring kernel
+          |                         |
+          v                         v
+   aggregation / metrics <----- request outcomes
+          |
+          v
+ reproducible run directory -----> read-only run comparison
 ```
 
-Each server handles one request at a time in first-come, first-served order.
-The simulator samples stochastic service times, costs, and failures. Policies
-can see the current queue state, but learning policies receive a request's
-service-time result only after it completes. Fixed request ordering and seeded
-trials make the comparisons reproducible.
+Each capacity-one server processes requests in FIFO order. A request's total
+latency is its queue delay plus sampled service time. Policies see current
+active and queued counts, but not hidden service-time parameters. Learning
+policies observe an outcome only when its request completes.
 
-## Policies implemented
+The simulator advances visible load from a completion-event heap. It touches
+only servers whose completions are due instead of polling every server at every
+arrival. Delayed policy feedback uses a separate heap because queue visibility
+and learning feedback are distinct responsibilities.
 
-| Policy | Decision rule | Main tradeoff |
-| --- | --- | --- |
-| Random | Choose a uniform server index. | Useful neutral baseline; ignores all state. |
-| Round Robin | Cycle through indexes. | Balances assignments, not load or speed. |
-| Least Loaded | Choose the fewest active plus queued requests. | Responds to congestion but ignores speed, cost, and reliability. |
-| Epsilon Greedy | Learn mean service time; explore with epsilon = 0.1. | Can overload the fastest-looking server. |
-| UCB | Balance low mean service time against uncertainty. | Queue-blind and slow to forget history. |
-| Queue-Aware UCB | Estimate service time while accounting for visible outstanding work. | Uses a capacity-one FIFO heuristic. |
-| Sliding-Window UCB | Use UCB over the last 50 completed outcomes. | Adapts sooner, but with noisier estimates. |
-| Contextual Queue-Aware UCB | Estimate queue-adjusted service time by workload class. | Used only for the heterogeneous workload experiment. |
+## Policies
 
-## Experiments
+| Policy | Core decision |
+| --- | --- |
+| Random | Uniform random server |
+| Round Robin | Next server in stable sequence order |
+| Least Loaded | Fewest active plus queued requests |
+| Epsilon Greedy | Lowest learned mean service time, with 0.1 exploration |
+| UCB | Optimistic learned service time with uncertainty bonus |
+| Sliding-Window UCB | UCB over the most recent 50 completed outcomes |
+| Queue-Aware UCB | Optimistic service time multiplied by visible outstanding load |
+| Contextual Queue-Aware UCB | Queue-Aware UCB with separate estimates for SMALL, MEDIUM, and LARGE requests |
 
-The canonical experiments use deterministic arrivals and 20 trial seeds
-(`0` through `19`), with stochastic service and failure draws controlled by
-each seed.
+All cold starts, tie-breaks, random-number use, and delayed-feedback rules are
+deterministic for a fixed seed. Candidate scoring is  exhaustive:
+the request class, learned means, uncertainty, and live queue load can all
+change the winner, and no simple exact pruning rule reduced work without
+comparable global maintenance.
 
-- **Baseline:** three homogeneous servers with fixed mean service times of
+## Experiments and findings
+
+Every canonical experiment uses seeds `0` through `19`.
+
+- **Baseline:** 500 requests routed among fixed servers with mean service times
   0.8, 1.2, and 1.8.
-- **Regime change:** the same three servers, with Server 0 slowing and Server
-  1 speeding up at time 100.0 without notifying policies.
-- **Heterogeneous:** balanced, shuffled SMALL / MEDIUM / LARGE requests with
-  class-specific specialist server profiles.
+- **Regime change:** at time 100, Server 0 slows from 0.8 to 1.8 while Server 1
+  speeds up from 1.2 to 0.7. Policies are not notified.
+- **Heterogeneous:** 600 balanced, deterministically shuffled SMALL, MEDIUM,
+  and LARGE requests. The three servers specialize in different classes.
 
-The generated CSVs contain one row per policy/trial plus per-policy means and
-sample standard deviations. Trial-level p95 values are averaged; they are not
-pooled into one percentile.
+The important result is the heterogeneous one. Contextual Queue-Aware UCB
+learned the specialist structure while accounting for congestion and achieved
+the lowest mean latency:
 
-## Install and run
+| Policy | Heterogeneous mean latency | Mean queue delay |
+| --- | ---: | ---: |
+| Contextual Queue-Aware UCB | **1.202** | **0.501** |
+| Least Loaded | 2.176 | 1.145 |
+| Queue-Aware UCB | 2.668 | 1.648 |
+| Round Robin | 4.778 | 3.763 |
 
-From the repository root:
+It routed an average of 159.25 of 200 SMALL requests to the SMALL specialist,
+118.20 MEDIUM requests to the MEDIUM specialist, and 152.20 LARGE requests to
+the LARGE specialist.
+
+Two other findings shaped the design:
+
+- In the baseline, Least Loaded had the best mean latency (`3.431`).
+  Queue-blind epsilon-greedy and UCB overloaded the fastest-looking server and
+  reached `67.551` and `67.858`.
+- After the regime change, Queue-Aware UCB reached `5.671` post-change mean
+  latency versus `165.129` for UCB. Visible congestion limited the damage from
+  stale full-history estimates.
+
+The systems investigation followed the measured bottleneck:
+
+```text
+larger-pool stress benchmark
+        -> all-server polling exposed
+        -> event-driven completion updates
+        -> exact candidate scan became dominant
+        -> simple exact pruning rejected
+        -> optional native scoring added
+        -> Python/native boundary preparation reduced
+```
+
+One local 60,000-request stress measurement made the scaling visible: the
+100-server Python run took about `6.89x` the three-server time. Profiling then
+showed candidate scoring dominating the 100-server path. These timings are
+machine-dependent engineering evidence, not scientific policy results.
+
+## Install
+
+Python 3.11 or newer is required.
 
 ```bash
-python3 -m pip install -e ".[dev]"
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -e ".[dev]"
 pytest -q
+```
+
+`python -m pip install -e .` installs the runtime without pytest. The build
+attempts the small optional C++17 extension because pybind11 is a build
+dependency, but the extension is marked optional: a failed native compile does
+not prevent pure-Python use. A working C++17 compiler is required only for
+`backend="native"`.
+
+Check the installed command and module entry point:
+
+```bash
+arl --help
+python -m adaptive_resource_lab --help
+```
+
+## Run
+
+Canonical scripts write CSVs and plots beneath `results/`:
+
+```bash
 python3 experiments/run_baseline.py
 python3 experiments/run_regime_change.py
 python3 experiments/run_heterogeneous.py
 ```
 
-### Config-driven runs
-
-Canonical experiment scripts remain convenient entry points. JSON configs make
-it easy to run a selected policy and seed set without editing Python source:
+Config-driven runs select a canonical experiment, policy subset, seed set, and
+output parent without redefining scientific behavior:
 
 ```bash
-arl run configs/heterogeneous.json
-# or
-python -m adaptive_resource_lab run configs/heterogeneous.json
-```
-
-For config-driven execution, `output_dir` is the parent directory for
-self-contained run artifacts, rather than a directory whose contents are
-overwritten. Each successful invocation creates one new immutable-looking run
-directory:
-
-```text
-runs/
-└── 20260728T183012Z_heterogeneous_7fa21c3d/
-    ├── config.json
-    ├── metadata.json
-    ├── trial_metrics.csv
-    ├── summary_metrics.csv
-    └── plots/
-        ├── overall_mean_latency.png
-        ├── latency_by_workload.png
-        └── routing_by_workload.png
-```
-
-`config.json` is a normalized snapshot of the validated settings that were
-executed. `metadata.json` records concise provenance such as the code revision,
-worker count, run time, and UTC timestamps. The runner creates these artifacts
-in a temporary sibling directory and publishes the final directory only after
-trials, CSVs, plots, and metadata all succeed, so a failed run does not look
-like a completed one.
-
-### Parallel config runs
-
-Configured trials are independent, so a run can use multiple processes:
-
-```bash
+arl run configs/heterogeneous_quick.json
 arl run configs/heterogeneous.json --workers 4
 ```
 
-`--workers 1` is the default. Worker count is an execution choice, not part of
-the JSON schema: it does not change experiment seeds or results. Each process
-runs fresh policy and simulator state for one policy/seed trial; completed
-trials are sorted back into the configuration's policy and seed order before
-aggregation, CSV writing, and plot generation. Those parent-side artifacts are
-published as one run directory only after every step completes.
+Each successful run is published atomically as a self-contained directory:
 
-For example:
-
-```json
-{
-  "experiment": "heterogeneous",
-  "policies": ["least_loaded", "queue_aware_ucb", "contextual_queue_aware_ucb"],
-  "seeds": [0, 1, 2],
-  "output_dir": "runs"
-}
+```text
+runs/<run-id>/
+├── config.json
+├── metadata.json
+├── trial_metrics.csv
+├── summary_metrics.csv
+└── plots/
 ```
 
-Configs select a canonical experiment, policy subset, seed set, and output
-parent. They do not redefine servers, workloads, or simulator behavior.
+Workers receive immutable trial metadata and build fresh simulator and policy
+state. The parent restores configured policy/seed order before floating-point
+aggregation and artifact writing, so worker count cannot change scientific
+CSVs.
 
-### Compare completed runs
-
-Compare two completed config-driven runs without modifying either historical
-directory:
+Compare two completed runs without modifying either one:
 
 ```bash
 arl compare runs/<run-a> runs/<run-b>
-# or
-python -m adaptive_resource_lab compare runs/<run-a> runs/<run-b>
 ```
 
-The report shows shared and unique policies, summary-metric changes, seed
-overlap, provenance warnings, and paired trial deltas for shared policy / seed
-combinations. Different Git revisions or Python versions are warnings;
-different experiment families are rejected. Shared seeds make direct paired
-comparisons possible, but the tool does not perform statistical significance
-testing.
+Comparison validates each artifact set, rejects different experiment
+families, reports provenance differences, and pairs trial deltas by
+`(policy, seed)` rather than CSV row position.
 
-### Performance benchmark
+## Benchmark and profile
 
-The benchmark scales the same heterogeneous simulation across larger request
-counts and different worker counts to measure where multiprocessing starts
-paying off. It uses Contextual Queue-Aware UCB as one representative
-queue-aware learning policy and measures trial execution/collection only, not
-normal aggregation, CSV artifacts, or plots.
+Performance tools write only ignored, machine-local artifacts:
 
 ```bash
 arl benchmark --preset quick
 arl benchmark --preset full
-# or
-python -m adaptive_resource_lab benchmark --preset quick
-```
-
-`quick` runs 8 trials at 600 and 6,000 requests with 1, 2, and 4 workers.
-`full` runs 20 trials at 600, 6,000, and 60,000 requests with those same
-worker counts and three timing repetitions. The table reports mean and minimum
-runtime, requests/second, speedup (`serial time / parallel time`), and parallel
-efficiency (`speedup / worker count`). Throughput, speedup, and efficiency use
-the minimum of each repetition set to reduce the effect of short system
-interruptions. Measurements overwrite
-`benchmarks/results/benchmark_results.csv`, which is ignored by Git.
-
-Benchmark numbers depend on the machine and current system load; they are
-evidence for future profiling, not universal performance claims.
-
-### Serial profiling
-
-Use the focused profiling command to find where the large serial heterogeneous
-simulation spends its time before making performance changes:
-
-```bash
-arl profile
-# or
-python -m adaptive_resource_lab profile
-```
-
-It profiles 20 deterministic one-worker trials of 60,000 balanced requests
-with Contextual Queue-Aware UCB. The timed region covers task construction,
-serial trial execution, and ordered result collection; it excludes normal
-experiment CSVs, plots, and console formatting. Smaller focused runs are
-available when checking the workflow:
-
-```bash
+arl benchmark --preset stress
 arl profile --requests 600 --trials 2
+arl profile --requests 60000 --trials 1 --servers 100
 ```
 
-Raw `cProfile` data and a readable `pstats` summary are written to the ignored
-local `profiles/` directory. Profile results are machine-dependent and are
-intended to guide later investigation, not to establish a fixed ranking.
+The regular benchmark measures trial execution across worker counts. The
+stress preset varies server-pool size. Profiling uses the same serial task
+builder and executor as production runs.
 
-The public package supports direct use as well:
+## Optional native scorer
+
+The default contextual backend is Python and remains the source of truth:
 
 ```python
-from adaptive_resource_lab import RandomPolicy, Request, ServerConfig, Simulator
+from adaptive_resource_lab import ContextualQueueAwareUCBPolicy
 
-simulator = Simulator(
-    [
-        ServerConfig(
-            0,
-            mean_service_time=1.0,
-            cost_per_request=0.05,
-            failure_probability=0.01,
-        )
-    ],
-    policy=RandomPolicy(),
-    seed=7,
-)
-outcomes = simulator.run([Request(request_id=0, arrival_time=0.0)])
+python_policy = ContextualQueueAwareUCBPolicy()
+native_policy = ContextualQueueAwareUCBPolicy(backend="native")
 ```
 
-## Tests
+C++ receives only five temporary inputs for one workload class: mean service
+times, observation counts, outstanding counts, total observations, and
+`alpha`. It returns the winning sequence index and retains no state. Python
+continues to own cold starts, visible load, delayed feedback, running means,
+selection bookkeeping, resets, metrics, and experiments.
 
-The test suite covers domain validation, queues, delayed feedback, policy
-reset and learning behavior, metrics, canonical experiments, CSV schemas,
-plots, config validation, and deterministic config-driven runs.
+The public native function validates arbitrary sequence inputs. The policy
+uses a private prepared-list entry point only after Python has established the
+same invariants. Both paths use `double`, the same arithmetic order and
+`1e-9` floor, a full candidate scan, and strict-less-than winner replacement
+to preserve Python's first-index tie-break.
 
-## Project structure
+## Tests and repository map
+
+The suite covers domain validation, FIFO behavior, delayed feedback,
+event-driven/reference equivalence, policy/reference equivalence,
+Python/native parity, deterministic multiprocessing, run atomicity, comparison
+pairing, and exact hashes for all six canonical scientific CSVs.
 
 ```text
-src/adaptive_resource_lab/  Simulator, policies, metrics, experiments, and CLI
-configs/                    Example JSON run configurations
-experiments/                Canonical runnable entry points
-tests/                      Behavioral and deterministic regression tests
-results/                    Generated plots and CSV artifacts
-runs/                       Ignored self-contained config-driven run artifacts
-benchmarks/results/         Local machine-dependent benchmark CSV (ignored)
-profiles/                   Local machine-dependent cProfile artifacts (ignored)
-docs/project_walkthrough.md Detailed model and results guide
+src/adaptive_resource_lab/
+├── simulator.py          event ordering and trial simulation
+├── server.py             mutable capacity-one FIFO state
+├── policies.py           routing and learning algorithms
+├── runner.py             serial/process trial orchestration
+├── run_artifacts.py      atomic publication and provenance
+├── comparison.py         read-only completed-run comparison
+├── benchmark.py          worker and resource-pool measurements
+├── profile_run.py        focused cProfile workflow
+├── native.py             optional Python/C++ boundary
+└── native/selection.cpp  stateless exact scoring kernel
+
+configs/                  validated run selections
+experiments/              canonical script entry points
+tests/                    behavioral and regression tests
+results/                  canonical scientific outputs and plots
+docs/project_walkthrough.md
 ```
 
-## Limitations and next steps
+## Limitations
 
-The model uses capacity-one FIFO servers, synthetic service-time distributions,
-and simplified learning objectives. It is a local simulator, not a cloud
-scheduler. The contextual policy also approximates mixed-class FIFO queues by
-using the current request class for outstanding work.
+- Workloads, service times, and failures are synthetic.
+- Servers are capacity-one FIFO resources.
+- Most learning policies optimize service time rather than total latency,
+  cost, or reliability.
+- Contextual queue prediction treats outstanding mixed-class work as if it
+  matched the request currently being routed.
+- Exact candidate selection still scales linearly with server count.
+- Native acceleration is optional and is most useful for larger pools; Python
+  still gathers current visible load at every native call.
+- Trial parallelism is local process-based execution, not distributed or cloud
+  infrastructure.
 
-Process-level parallelism only covers independent trials. It is not distributed
-execution, and very small configurations can be slower with multiple workers
-because process startup has a fixed cost.
-
-## Deeper walkthrough
-
-For the detailed model, policy behavior, and complete experiment discussion,
-see the [project walkthrough](docs/project_walkthrough.md).
+For the full model, policy formulas, determinism contracts, scaling
+investigation, and architecture decisions, read
+[the project walkthrough](docs/project_walkthrough.md).

@@ -13,7 +13,9 @@ from adaptive_resource_lab.heterogeneous import (
     aggregate_trial_results,
     build_requests,
     build_server_configs,
+    build_stress_server_configs,
     run_experiment,
+    run_stress_trial,
     run_trial,
     run_trials,
 )
@@ -67,6 +69,58 @@ def test_heterogeneous_server_profiles_match_the_specialist_matrix() -> None:
         (0.9, 0.65, 1.1),
         (1.6, 1.0, 0.55),
     ]
+
+
+@pytest.mark.parametrize("server_count", (3, 10, 30))
+def test_stress_server_pool_cycles_specialists_in_stable_unique_id_order(
+    server_count: int,
+) -> None:
+    first = build_stress_server_configs(server_count)
+    second = build_stress_server_configs(server_count)
+    canonical = build_server_configs()
+
+    assert first == second
+    assert [config.server_id for config in first] == list(range(server_count))
+    assert len({config.server_id for config in first}) == server_count
+    assert first[:3] == canonical
+    assert [
+        config.workload_service_profile for config in first
+    ] == [
+        canonical[index % 3].workload_service_profile
+        for index in range(server_count)
+    ]
+    assert [config.cost_per_request for config in first] == [
+        canonical[index % 3].cost_per_request for index in range(server_count)
+    ]
+    assert [config.failure_probability for config in first] == [
+        canonical[index % 3].failure_probability for index in range(server_count)
+    ]
+
+
+@pytest.mark.parametrize("server_count", (0, -1))
+def test_stress_server_pool_rejects_nonpositive_counts(server_count: int) -> None:
+    with pytest.raises(ValueError, match="positive"):
+        build_stress_server_configs(server_count)
+
+
+def test_stress_trial_is_deterministic_and_routes_only_to_its_larger_pool() -> None:
+    first = run_stress_trial(
+        CONTEXTUAL_QUEUE_AWARE_UCB_NAME,
+        seed=7,
+        request_count=30,
+        server_count=10,
+    )
+    second = run_stress_trial(
+        CONTEXTUAL_QUEUE_AWARE_UCB_NAME,
+        seed=7,
+        request_count=30,
+        server_count=10,
+    )
+
+    assert first == second
+    assert first.server_ids == tuple(range(10))
+    assert len(first.server_request_counts) == 10
+    assert sum(first.server_request_counts) == 30
 
 
 def test_reduced_trials_include_every_policy_and_complete_class_metrics() -> None:

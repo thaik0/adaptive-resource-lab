@@ -14,12 +14,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
 
-from .benchmark import BENCHMARK_POLICY_NAME, build_benchmark_trial_tasks
+from .benchmark import (
+    BENCHMARK_POLICY_NAME,
+    build_benchmark_trial_tasks,
+    build_stress_benchmark_trial_tasks,
+)
 from .heterogeneous import WORKLOAD_CLASSES
 from .runner import TrialResult, execute_trial_tasks
 
 DEFAULT_PROFILE_REQUEST_COUNT = 60_000
 DEFAULT_PROFILE_TRIAL_COUNT = 20
+DEFAULT_PROFILE_SERVER_COUNT = 3
 PROFILE_WORKER_COUNT = 1
 PROFILE_OUTPUT_DIR = Path("profiles")
 _STATS_ENTRY_LIMIT = 25
@@ -54,6 +59,7 @@ class ProfileRunResult:
 
     request_count: int
     trial_count: int
+    server_count: int
     worker_count: int
     elapsed_seconds: float
     raw_profile_path: Path
@@ -69,8 +75,10 @@ def run_profile(
     *,
     request_count: int = DEFAULT_PROFILE_REQUEST_COUNT,
     trial_count: int = DEFAULT_PROFILE_TRIAL_COUNT,
+    server_count: int = DEFAULT_PROFILE_SERVER_COUNT,
     output_directory: Path = PROFILE_OUTPUT_DIR,
     print_output: bool = True,
+    contextual_backend: str = "python",
 ) -> ProfileRunResult:
     """Profile serial task construction through ordered result collection.
 
@@ -79,20 +87,31 @@ def run_profile(
     order. It excludes profile artifact writing, pstats formatting, plotting,
     experiment CSV writing, correctness comparisons, and multiprocessing.
     """
-    _validate_profile_inputs(request_count, trial_count)
+    _validate_profile_inputs(request_count, trial_count, server_count)
     output_path = Path(output_directory)
     raw_profile_path = output_path / _profile_filename(
-        request_count, trial_count, extension="prof"
+        request_count, trial_count, server_count=server_count, extension="prof"
     )
     text_summary_path = output_path / _profile_filename(
-        request_count, trial_count, extension="txt"
+        request_count, trial_count, server_count=server_count, extension="txt"
     )
 
     profiler = cProfile.Profile()
     started_at = perf_counter()
     profiler.enable()
     try:
-        tasks = build_benchmark_trial_tasks(request_count, trial_count)
+        tasks = (
+            build_benchmark_trial_tasks(
+                request_count, trial_count, contextual_backend=contextual_backend
+            )
+            if server_count == 3
+            else build_stress_benchmark_trial_tasks(
+                request_count,
+                trial_count,
+                server_count,
+                contextual_backend=contextual_backend,
+            )
+        )
         trial_results = tuple(execute_trial_tasks(tasks, workers=PROFILE_WORKER_COUNT))
     finally:
         profiler.disable()
@@ -138,6 +157,7 @@ def run_profile(
     result = ProfileRunResult(
         request_count=request_count,
         trial_count=trial_count,
+        server_count=server_count,
         worker_count=PROFILE_WORKER_COUNT,
         elapsed_seconds=elapsed_seconds,
         raw_profile_path=raw_profile_path,
@@ -162,6 +182,7 @@ def format_console_summary(result: ProfileRunResult) -> str:
         "Workload:",
         f"  {result.request_count:,} requests/trial",
         f"  {result.trial_count} trials",
+        f"  {result.server_count} servers",
         f"  {result.worker_count} worker",
         f"  {BENCHMARK_POLICY_NAME}",
         "",
@@ -179,7 +200,9 @@ def format_console_summary(result: ProfileRunResult) -> str:
     return "\n".join(lines)
 
 
-def _validate_profile_inputs(request_count: int, trial_count: int) -> None:
+def _validate_profile_inputs(
+    request_count: int, trial_count: int, server_count: int
+) -> None:
     """Require a positive, balanced workload and a positive trial count."""
     if _is_not_positive_integer(request_count):
         raise ProfileConfigurationError("profile request count must be positive")
@@ -187,10 +210,20 @@ def _validate_profile_inputs(request_count: int, trial_count: int) -> None:
         raise ProfileConfigurationError("profile request count must be divisible by three")
     if _is_not_positive_integer(trial_count):
         raise ProfileConfigurationError("profile trial count must be positive")
+    if _is_not_positive_integer(server_count):
+        raise ProfileConfigurationError("profile server count must be positive")
 
 
-def _profile_filename(request_count: int, trial_count: int, *, extension: str) -> str:
+def _profile_filename(
+    request_count: int,
+    trial_count: int,
+    *,
+    server_count: int,
+    extension: str,
+) -> str:
     """Return the stable local artifact filename for one workload scale."""
+    if server_count != 3:
+        return f"heterogeneous_{request_count}_{trial_count}_{server_count}_servers.{extension}"
     return f"heterogeneous_{request_count}_{trial_count}.{extension}"
 
 
@@ -219,6 +252,8 @@ def _format_text_summary(result: ProfileRunResult) -> str:
         "Workload:",
         f"  Requests per trial: {result.request_count:,}",
         f"  Trials: {result.trial_count}",
+        f"  Servers: {result.server_count}",
+        f"  Server-context statistic cells: {result.server_count * len(WORKLOAD_CLASSES)}",
         f"  Workers: {result.worker_count}",
         f"  Policy: {BENCHMARK_POLICY_NAME}",
         f"  Elapsed: {result.elapsed_seconds:.6f}s",

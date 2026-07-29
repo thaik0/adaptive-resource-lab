@@ -11,6 +11,9 @@ profiles/
 
 # C extensions
 *.so
+*.pyd
+*.dylib
+*.o
 
 # Distribution / packaging
 .Python
