@@ -1,6 +1,6 @@
 # Technical Walkthrough
 
-Adaptive Resource Lab is a deterministic simulator for adaptive request
+Adaptive Routing Simulator is a deterministic simulator for adaptive request
 routing. It studies a deceptively difficult systems decision: which constrained
 resource should receive a request when service speed is unknown, queues are
 changing, and the result of a decision is not observable until later?
